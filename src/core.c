@@ -608,7 +608,7 @@ static void relayd_receive_packets(struct relayd_event *event)
 		if (len < 0) {
 			if (errno == EAGAIN || errno == EWOULDBLOCK)
 				break;
-			if (errno == EINTR)
+			if (errno == EINTR || errno == ENOBUFS)
 				continue;
 			break;
 		}

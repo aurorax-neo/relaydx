@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-08
+
+### 🐛 Bug Fixes
+- 修复 `init_ndp_proxy()` 在同一 `NETLINK_ROUTE` 套接字上未等待 `RTM_GETADDR`（`NLM_F_DUMP`）读取完 `NLMSG_DONE` 即并发发送 `RTM_GETNEIGH`（`NLM_F_DUMP`）触发内核 `-EBUSY`、导致启动或重载后已有 IPv6 邻居未能立即导入 `/128` 路由的问题；同时补齐边缘触发套接字在 `ENOBUFS` 下的持续排空处理
+- 移除 `compose.yaml` 与 Docker 部署文档中默认的 `/proc/sys/net` 读写挂载，统一改为宿主机 `sysctl.d` 配合 `--no-sysctl`，兼容 Docker 29+ / `runc` 1.2+ 对 `/proc` 子路径挂载的安全限制
+
 ## [0.2.0] - 2026-12-08
 
 ### 💥 Breaking Changes

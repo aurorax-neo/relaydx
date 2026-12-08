@@ -39,7 +39,7 @@ Official release binaries are fully static musl builds, so they do not require
 a particular glibc version. For x86-64 Linux, download and install with:
 
 ```sh
-VERSION=v0.2.0
+VERSION=v0.2.1
 TARGET=x86_64-unknown-linux-musl
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz.sha256"
@@ -60,7 +60,7 @@ TARGET=aarch64-unknown-linux-musl
 Each archive has one top-level directory with a flat layout:
 
 ```text
-relaydx-v0.2.0-x86_64-unknown-linux-musl/
+relaydx-v0.2.1-x86_64-unknown-linux-musl/
 ├── relaydx
 ├── relaydx.service
 ├── relaydx.default
@@ -93,7 +93,7 @@ sudo relaydx-update
 Install a specific release:
 
 ```sh
-sudo relaydx-update v0.2.0
+sudo relaydx-update v0.2.1
 ```
 
 If GitHub is slow or blocked, use a download mirror that prefixes GitHub URLs,
@@ -101,7 +101,7 @@ such as `https://ghfast.top`:
 
 ```sh
 sudo relaydx-update --mirror https://ghfast.top
-sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.0
+sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.1
 ```
 
 The same variable can be stored in `/etc/default/relaydx`:
@@ -144,24 +144,26 @@ docker pull ghcr.io/aurorax-neo/relaydx:latest
 
 Because `relaydx` operates directly on host L2/L3 interfaces (`AF_PACKET`) and
 kernel policy routing tables (`NETLINK_ROUTE`), run the container on a Linux
-host with `--network host` and `NET_ADMIN` + `NET_RAW` capabilities:
+host with `--network host` and `NET_ADMIN` + `NET_RAW` capabilities.
+
+With `--network host`, `/proc/sys` is mounted read-only inside unprivileged
+containers, Docker rejects `--sysctl`, and Docker 29+ / `runc` 1.2+ blocks bind
+mounts inside `/proc` (`-v /proc/sys/net:/proc/sys/net:rw` fails with
+`cannot be mounted because it is inside /proc`). Configure the forwarding
+sysctls on the host first (see **Required kernel and firewall configuration**)
+and pass `--no-sysctl` to the container:
 
 ```sh
-docker run -d --name relaydx \
-    --restart unless-stopped \
-    --network host \
-    --cap-add NET_ADMIN \
-    --cap-add NET_RAW \
-    -v /proc/sys/net:/proc/sys/net:rw \
-    ghcr.io/aurorax-neo/relaydx:latest \
-    -4 -6 -u wan0 -d lan0 --dhcp4 --bcast4 --arp-subnet4
-```
+cat <<'EOF' | sudo tee /etc/sysctl.d/99-relaydx.conf
+net.ipv4.ip_forward = 1
+net.ipv4.conf.all.rp_filter = 0
+net.ipv4.conf.wan0.rp_filter = 0
+net.ipv4.conf.lan0.rp_filter = 0
+net.ipv6.conf.all.forwarding = 1
+net.ipv6.conf.wan0.accept_ra = 2
+EOF
+sudo sysctl --system
 
-If `/proc/sys` must remain read-only inside the container, configure the
-forwarding sysctls on the host (see **Required kernel and firewall
-configuration**) and append `--no-sysctl`:
-
-```sh
 docker run -d --name relaydx \
     --restart unless-stopped \
     --network host \
@@ -171,8 +173,8 @@ docker run -d --name relaydx \
     -4 -6 -u wan0 -d lan0 --dhcp4 --bcast4 --arp-subnet4 --no-sysctl
 ```
 
-For Docker Compose or local source builds, edit the interface names in
-`compose.yaml` and run:
+For Docker Compose or local source builds, apply `/etc/sysctl.d/99-relaydx.conf`
+for your interfaces, edit the interface names in `compose.yaml`, and run:
 
 ```sh
 # Pull the prebuilt GHCR image:

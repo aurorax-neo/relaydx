@@ -1,3 +1,17 @@
+# Before starting the container, configure forwarding sysctls on the host
+# (Docker 29+ / runc 1.2+ blocks mounting /proc/sys/net inside /proc, and
+# --sysctl is incompatible with network_mode: host):
+#
+#   cat <<'EOF' | sudo tee /etc/sysctl.d/99-relaydx.conf
+#   net.ipv4.ip_forward = 1
+#   net.ipv4.conf.all.rp_filter = 0
+#   net.ipv4.conf.wls224.rp_filter = 0
+#   net.ipv4.conf.ens256.rp_filter = 0
+#   net.ipv6.conf.all.forwarding = 1
+#   net.ipv6.conf.wls224.accept_ra = 2
+#   EOF
+#   sudo sysctl --system
+
 services:
   relaydx:
     image: ghcr.io/aurorax-neo/relaydx:latest
@@ -12,9 +26,6 @@ services:
       - NET_ADMIN
       - NET_RAW
     volumes:
-      # Allow relaydx to manage /proc/sys/net forwarding & accept_ra sysctls.
-      # Alternatively, configure sysctls on the host and append --no-sysctl.
-      - /proc/sys/net:/proc/sys/net:rw
       # Optional persistent directory for --lease-file6 /var/lib/relaydx/leases.
       - relaydx-state:/var/lib/relaydx
     # Replace wls224 (upstream) and ens256 (downstream) with your host interfaces.
@@ -28,6 +39,7 @@ services:
       - "--dhcp4"
       - "--bcast4"
       - "--arp-subnet4"
+      - "--no-sysctl"
 
 volumes:
   relaydx-state:

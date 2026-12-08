@@ -327,4 +327,43 @@ echo "[PASS] 3b. Switching to an IPv4-only hotspot deprecated the IPv6 prefix an
 kill -TERM "$p"
 wait "$p"
 p=""
+
+# ------ 5. initial IPv6 neighbor /128 route import on startup & SIGHUP ------
+# Regression test for concurrent NLM_F_DUMP (-EBUSY) on rtnl_event.socket:
+# add enough IPv6 addresses in nsrelay (>1 netlink dump skb, ~3.8 KiB) so
+# RTM_GETADDR stays active (nlk->cb_running = true) until NLMSG_DONE is read,
+# reproducing multi-interface Docker hosts and pre-6.x kernels.
+for i in $(seq 1 60); do
+    R ip -6 addr add "fd00:eb51::${i}/128" dev lo nodad
+done
+U ip -6 addr add fe80::400/64 dev up0
+U ip -6 addr add 2001:db8:4444::1/64 dev up0 nodad
+R ip -6 addr add 2001:db8:4444::10/64 dev rdx0 nodad
+down_mac=$(D cat /sys/class/net/down0/address)
+R ip -6 neigh replace 2001:db8:4444::2201 lladdr "$down_mac" nud stale dev rdx1
+R ip -6 route del 2001:db8:4444::2201/128 dev rdx1 2>/dev/null || true
+
+LOG2="$WORK/relay2.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -4 -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG2" 2>&1 &
+p=$!
+relay2_active() {
+    [ "$(grep -c "Relay active" "$LOG2" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay2_active 1
+R ip -6 route show 2001:db8:4444::2201/128 | grep -q "2001:db8:4444::2201 dev rdx1"
+
+# SIGHUP drops learned /128 routes in deinit_ndp_proxy() and must re-import
+# the still-STALE neighbor immediately on re-init.
+kill -HUP "$p"
+wait_for 5 relay2_active 2
+R ip -6 route show 2001:db8:4444::2201/128 | grep -q "2001:db8:4444::2201 dev rdx1"
+! grep -qi "busy" "$LOG2"
+! grep -qi "dump failed" "$LOG2"
+! grep -qi "netlink operation failed" "$LOG2"
+echo "[PASS] 5. Pre-existing STALE IPv6 neighbor imported into /128 route on startup and SIGHUP"
+
+kill -TERM "$p"
+wait "$p"
+p=""
 echo "ALL_HOTSPOT_SWITCH_E2E_PASSED"

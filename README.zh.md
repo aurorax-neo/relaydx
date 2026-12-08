@@ -37,7 +37,7 @@ sudo cmake --install cmake-build-linux --prefix /usr
 可使用以下命令下载并安装：
 
 ```sh
-VERSION=v0.2.0
+VERSION=v0.2.1
 TARGET=x86_64-unknown-linux-musl
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz.sha256"
@@ -58,7 +58,7 @@ TARGET=aarch64-unknown-linux-musl
 每个压缩包只有一个顶层目录，内部为简单的平铺结构：
 
 ```text
-relaydx-v0.2.0-x86_64-unknown-linux-musl/
+relaydx-v0.2.1-x86_64-unknown-linux-musl/
 ├── relaydx
 ├── relaydx.service
 ├── relaydx.default
@@ -91,7 +91,7 @@ sudo relaydx-update
 安装指定版本：
 
 ```sh
-sudo relaydx-update v0.2.0
+sudo relaydx-update v0.2.1
 ```
 
 如果 GitHub 访问较慢或被拦截，可使用会给 GitHub URL 加前缀的加速镜像，
@@ -99,7 +99,7 @@ sudo relaydx-update v0.2.0
 
 ```sh
 sudo relaydx-update --mirror https://ghfast.top
-sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.0
+sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.1
 ```
 
 也可以写进 `/etc/default/relaydx`：
@@ -137,23 +137,26 @@ docker pull ghcr.io/aurorax-neo/relaydx:latest
 
 由于 `relaydx` 直接操作宿主机二/三层网卡（`AF_PACKET`）与策略路由表
 （`NETLINK_ROUTE`），在 Linux 宿主机上需使用 `--network host` 并授予
-`NET_ADMIN` 与 `NET_RAW` 权限运行：
+`NET_ADMIN` 与 `NET_RAW` 权限运行。
+
+在 `--network host` 非特权容器内 `/proc/sys` 默认只读，Docker 不支持同时传入
+`--sysctl`，且 Docker 29+ / 新版 `runc`（1.2+）禁止挂载 `/proc` 子路径
+（`-v /proc/sys/net:/proc/sys/net:rw` 会报错
+`cannot be mounted because it is inside /proc`）。因此请先在宿主机通过
+`sysctl.d` 配置转发参数（见 **转发所需的内核与防火墙配置**），并为容器传入
+`--no-sysctl`：
 
 ```sh
-docker run -d --name relaydx \
-    --restart unless-stopped \
-    --network host \
-    --cap-add NET_ADMIN \
-    --cap-add NET_RAW \
-    -v /proc/sys/net:/proc/sys/net:rw \
-    ghcr.io/aurorax-neo/relaydx:latest \
-    -4 -6 -u wan0 -d lan0 --dhcp4 --bcast4 --arp-subnet4
-```
+cat <<'EOF' | sudo tee /etc/sysctl.d/99-relaydx.conf
+net.ipv4.ip_forward = 1
+net.ipv4.conf.all.rp_filter = 0
+net.ipv4.conf.wan0.rp_filter = 0
+net.ipv4.conf.lan0.rp_filter = 0
+net.ipv6.conf.all.forwarding = 1
+net.ipv6.conf.wan0.accept_ra = 2
+EOF
+sudo sysctl --system
 
-若容器内保持 `/proc/sys` 只读，请先在宿主机配置好转发相关的 sysctl（见
-**转发所需的内核与防火墙配置**），并在启动参数末尾追加 `--no-sysctl`：
-
-```sh
 docker run -d --name relaydx \
     --restart unless-stopped \
     --network host \
@@ -163,8 +166,8 @@ docker run -d --name relaydx \
     -4 -6 -u wan0 -d lan0 --dhcp4 --bcast4 --arp-subnet4 --no-sysctl
 ```
 
-使用 Docker Compose 或本地源码构建时，先修改 `compose.yaml` 中的上下游接口名，
-然后执行：
+使用 Docker Compose 或本地源码构建时，先在宿主机应用对应的
+`/etc/sysctl.d/99-relaydx.conf` 并修改 `compose.yaml` 中的上下游接口名，然后执行：
 
 ```sh
 # 直接拉取预构建 GHCR 镜像启动：
