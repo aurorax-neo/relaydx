@@ -32,7 +32,7 @@ ip -6 addr add fd30::1/64 dev remote0
 ip netns exec nsclient ip -6 addr add fd10::2/56 dev client0
 ip netns exec nsremote ip -6 addr add fd30::100/64 dev far0
 ip netns exec nsremote ip -6 route add default via fd30::1
-$BIN --server6 -M . -i down0 --no-interface-watch --no-forwarding-setup -vv >/tmp/rdx-iana-e2e.log 2>&1 & p=$!
+$BIN --server6 -d down0 --no-watch --no-sysctl -vv >/tmp/rdx-iana-e2e.log 2>&1 & p=$!
 sleep 2
 result=$(ip netns exec nsclient python3 /tmp/relaydx-dhcp6-ia-test.py na client0 fd10::2)
 echo "$result"

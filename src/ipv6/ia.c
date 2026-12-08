@@ -96,15 +96,20 @@ int dhcpv6_init_ia(const struct relayd_config *relayd_config, int dhcpv6_socket)
 
 	// Parse static entries
 	for (size_t i = 0; i < config->dhcpv6_lease_len; ++i) {
-		char *saveptr;
+		/*
+		 * Parse without modifying the stored option string: this runs again
+		 * on every runtime reload.
+		 */
+		const char *spec = config->dhcpv6_lease[i];
+		const char *colon = strchr(spec, ':');
+		const char *duid = spec;
+		const char *assign = colon ? colon + 1 : NULL;
+		size_t duidlen = colon ? (size_t)(colon - spec) : 0;
 		char *endptr;
-		char *duid = strtok_r(config->dhcpv6_lease[i], ":", &saveptr), *assign;
-		size_t duidlen = (duid) ? strlen(duid) : 0;
 		unsigned long assigned;
 		if (!duidlen || duidlen % 2 || duidlen > 260 ||
-				!(assign = strtok_r(NULL, ":", &saveptr)) ||
-				(saveptr && *saveptr)) {
-			syslog(LOG_ERR, "Invalid static lease %s", config->dhcpv6_lease[i]);
+				!assign || !assign[0] || strchr(assign, ':')) {
+			syslog(LOG_ERR, "Invalid static lease %s", spec);
 			goto error;
 		}
 		for (size_t j = 0; j < duidlen; ++j) {

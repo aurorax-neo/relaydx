@@ -13,22 +13,21 @@ services:
       - NET_RAW
     volumes:
       # Allow relaydx to manage /proc/sys/net forwarding & accept_ra sysctls.
-      # Alternatively, configure sysctls on the host and append --no-forwarding-setup.
+      # Alternatively, configure sysctls on the host and append --no-sysctl.
       - /proc/sys/net:/proc/sys/net:rw
-      # Optional persistent directory for --state6 /var/lib/relaydx/leases.
+      # Optional persistent directory for --lease-file6 /var/lib/relaydx/leases.
       - relaydx-state:/var/lib/relaydx
     # Replace wls224 (upstream) and ens256 (downstream) with your host interfaces.
     command:
       - "-4"
       - "-6"
-      - "-M"
+      - "-u"
       - "wls224"
-      - "-I"
-      - "wls224"
-      - "-I"
+      - "-d"
       - "ens256"
-      - "--broadcast4"
       - "--dhcp4"
+      - "--bcast4"
+      - "--arp-subnet4"
 
 volumes:
   relaydx-state:

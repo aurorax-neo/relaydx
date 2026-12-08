@@ -22,6 +22,12 @@ if [ ! -e "$root/etc/default/relaydx" ]; then
     echo "Installed default configuration: /etc/default/relaydx"
 else
     echo "Preserved existing configuration: /etc/default/relaydx"
+    if grep -E '^[[:space:]]*RELAYDX_OPTIONS=' "$root/etc/default/relaydx" |
+            grep -Eq -- '(^|[[:space:]"'\''=])(-M|-i|-I|--master6|--interface|--managed-interface|--broadcast4|--no-dhcp4-parse|--timeout4|--rewrite-dns6|--always-default6|--deprecate-ula6|--ra-managed6|--ra-not-onlink6|--ra-preference6|--state6|--lease6|--static-ndp6|--learn-routes6|--rs6|--no-interface-watch|--no-forwarding-setup)([[:space:]"'\''=]|$)'; then
+        echo "WARNING: /etc/default/relaydx uses removed 0.1.x options." >&2
+        echo "         Update RELAYDX_OPTIONS (see \"Migrating from 0.1.x\" in README.md)," >&2
+        echo "         then run: systemctl restart relaydx" >&2
+    fi
 fi
 
 if [ -z "$root" ] && command -v systemctl >/dev/null 2>&1; then

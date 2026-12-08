@@ -335,6 +335,8 @@ ssize_t relayd_get_interface_addresses(int ifindex,
 				continue;
 
 			ifa = NLMSG_DATA(nh);
+			if (NLMSG_PAYLOAD(nh, 0) < sizeof(*ifa))
+				continue;
 			if (ifa->ifa_family != AF_INET6 ||
 					ifa->ifa_scope != RT_SCOPE_UNIVERSE ||
 					(ifa->ifa_flags & IFA_F_DADFAILED) ||
@@ -364,7 +366,7 @@ ssize_t relayd_get_interface_addresses(int ifindex,
 	}
 }
 
-static int relayd_get_interface_linklocal(int ifindex, struct in6_addr *out)
+int relayd_get_interface_linklocal(int ifindex, struct in6_addr *out)
 {
 	struct {
 		struct nlmsghdr nh;
@@ -381,7 +383,7 @@ static int relayd_get_interface_linklocal(int ifindex, struct in6_addr *out)
 	uint8_t buf[8192];
 	bool found = false;
 
-	if (ifindex <= 0 ||
+	if (ifindex <= 0 || rtnl_socket < 0 ||
 			send(rtnl_socket, &req, sizeof(req), 0) != (ssize_t)sizeof(req))
 		return -1;
 
@@ -411,6 +413,8 @@ static int relayd_get_interface_linklocal(int ifindex, struct in6_addr *out)
 				continue;
 
 			ifa = NLMSG_DATA(nh);
+			if (NLMSG_PAYLOAD(nh, 0) < sizeof(*ifa))
+				continue;
 			if (ifa->ifa_family != AF_INET6 ||
 					(ifa->ifa_flags & (IFA_F_DADFAILED | IFA_F_TENTATIVE)) ||
 					ifa->ifa_index != (unsigned int)ifindex)
@@ -423,11 +427,108 @@ static int relayd_get_interface_linklocal(int ifindex, struct in6_addr *out)
 						RTA_PAYLOAD(rta) >= sizeof(struct in6_addr)) {
 					const struct in6_addr *cand = RTA_DATA(rta);
 					if (IN6_IS_ADDR_LINKLOCAL(cand)) {
-						*out = *cand;
+						if (out)
+							*out = *cand;
 						found = true;
 						break;
 					}
 				}
+			}
+		}
+	}
+}
+
+ssize_t relayd_get_ipv4_subnets(int ifindex,
+		struct relayd_ipv4_subnet *subnets, size_t max_subnets)
+{
+	struct {
+		struct nlmsghdr nh;
+		struct ifaddrmsg ifa;
+	} req = {
+		.nh = {
+			.nlmsg_len = sizeof(req),
+			.nlmsg_type = RTM_GETADDR,
+			.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP,
+			.nlmsg_seq = ++rtnl_seq,
+		},
+		.ifa = {.ifa_family = AF_INET, .ifa_index = ifindex},
+	};
+	uint8_t buf[8192];
+	ssize_t count = 0;
+
+	if (ifindex <= 0 || rtnl_socket < 0 || !subnets || max_subnets == 0 ||
+			send(rtnl_socket, &req, sizeof(req), 0) != (ssize_t)sizeof(req))
+		return -1;
+
+	for (;;) {
+		ssize_t len = recv(rtnl_socket, buf, sizeof(buf), 0);
+		struct nlmsghdr *nh;
+
+		if (len < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+
+		for (nh = (struct nlmsghdr *)buf; NLMSG_OK(nh, len);
+				nh = NLMSG_NEXT(nh, len)) {
+			struct ifaddrmsg *ifa;
+			struct rtattr *rta;
+			const uint8_t *local_ip = NULL;
+			const uint8_t *addr_ip = NULL;
+			const uint8_t *chosen;
+			uint32_t ip_be, ip_host, mask;
+			int alen;
+
+			if (nh->nlmsg_seq != req.nh.nlmsg_seq)
+				continue;
+			if (nh->nlmsg_type == NLMSG_DONE)
+				return count;
+			if (nh->nlmsg_type == NLMSG_ERROR)
+				return -1;
+			if (nh->nlmsg_type != RTM_NEWADDR ||
+					count >= (ssize_t)max_subnets)
+				continue;
+
+			ifa = NLMSG_DATA(nh);
+			if (NLMSG_PAYLOAD(nh, 0) < sizeof(*ifa))
+				continue;
+			if (ifa->ifa_family != AF_INET ||
+					ifa->ifa_index != (unsigned int)ifindex ||
+					ifa->ifa_prefixlen > 32)
+				continue;
+
+			alen = IFA_PAYLOAD(nh);
+			for (rta = IFA_RTA(ifa); RTA_OK(rta, alen);
+					rta = RTA_NEXT(rta, alen)) {
+				if (rta->rta_type == IFA_LOCAL && RTA_PAYLOAD(rta) >= 4)
+					local_ip = RTA_DATA(rta);
+				else if (rta->rta_type == IFA_ADDRESS && RTA_PAYLOAD(rta) >= 4)
+					addr_ip = RTA_DATA(rta);
+			}
+			chosen = local_ip ? local_ip : addr_ip;
+			if (!chosen || chosen[0] == 0 || chosen[0] == 127 ||
+					chosen[0] >= 224)
+				continue;
+
+			memcpy(&ip_be, chosen, 4);
+			ip_host = ntohl(ip_be);
+			mask = ifa->ifa_prefixlen == 0 ? 0U :
+					(~0U << (32 - ifa->ifa_prefixlen));
+			subnets[count].net = ip_host & mask;
+			subnets[count].mask = mask;
+			subnets[count].prefixlen = ifa->ifa_prefixlen;
+			count++;
+
+			/* Point-to-point address: also accept the peer (gateway). */
+			if (local_ip && addr_ip && memcmp(local_ip, addr_ip, 4) &&
+					addr_ip[0] != 0 && addr_ip[0] != 127 && addr_ip[0] < 224 &&
+					count < (ssize_t)max_subnets) {
+				memcpy(&ip_be, addr_ip, 4);
+				subnets[count].net = ntohl(ip_be);
+				subnets[count].mask = ~0U;
+				subnets[count].prefixlen = 32;
+				count++;
 			}
 		}
 	}

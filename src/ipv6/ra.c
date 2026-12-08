@@ -18,6 +18,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include <stdbool.h>
 #include <sys/timerfd.h>
@@ -28,7 +29,8 @@
 
 
 static void forward_router_solicitation(const struct relayd_interface *iface);
-static void forward_router_advertisement(uint8_t *data, size_t len);
+static void forward_router_advertisement(uint8_t *data, size_t len,
+		const struct in6_addr *router);
 static int open_icmpv6_socket(struct icmp6_filter *filt,
 		struct ipv6_mreq *slave_mreq);
 
@@ -46,6 +48,78 @@ static struct relayd_event router_discovery_event = {
 static FILE *fp_route = NULL;
 static const struct relayd_config *config = NULL;
 static bool in_shutdown = false;
+
+#define RELAYD_MAX_CACHED_RA_ITEMS 32
+#define RELAYD_MAX_SEEN_ROUTERS 8
+#define RELAYD_DEPRECATION_CHUNK 12
+#define RELAYD_STALE_RA_CHECK_MS 8000
+
+enum {
+	RA_ITEM_PIO = 1,
+	RA_ITEM_RIO,
+	RA_ITEM_RDNSS,
+};
+
+/*
+ * One relayed RA item (prefix, route or DNS server), keyed by the upstream
+ * router that advertised it so that one router can never deprecate what
+ * another router on the same upstream link announces.
+ */
+struct cached_ra_item {
+	struct in6_addr router;
+	struct in6_addr addr;
+	uint8_t kind;
+	uint8_t prefix_len;
+	uint8_t flags;
+};
+
+struct ra_rio_opt {
+	uint8_t type;
+	uint8_t len;
+	uint8_t prefix_len;
+	uint8_t flags;
+	uint32_t lifetime;
+	struct in6_addr prefix;
+} __packed;
+
+struct ra_rdnss_hdr {
+	uint8_t type;
+	uint8_t len;
+	uint16_t reserved;
+	uint32_t lifetime;
+} __packed;
+
+/*
+ * Persisted across soft runtime reloads (hotspot / carrier transitions) so
+ * vanished upstream prefixes, RIO routes and RDNSS servers can be actively
+ * deprecated on downstream interfaces.
+ */
+static struct cached_ra_item ra_cache[RELAYD_MAX_CACHED_RA_ITEMS];
+static size_t ra_cache_count;
+static bool ra_cache_full_logged;
+static bool ra_link_reset;
+static struct in6_addr ra_seen_routers[RELAYD_MAX_SEEN_ROUTERS];
+static size_t ra_seen_count;
+static uint16_t ra_last_router_lifetime_be;
+static uint8_t ra_last_flags;
+static struct uloop_timeout stale_ra_timer;
+
+static void stale_ra_timer_cb(struct uloop_timeout *timeout);
+
+void reset_router_discovery_relay_cache(void)
+{
+	uloop_timeout_cancel(&stale_ra_timer);
+	ra_cache_count = 0;
+	ra_cache_full_logged = false;
+	ra_link_reset = false;
+	ra_seen_count = 0;
+}
+
+void router_discovery_relay_note_link_reset(void)
+{
+	if (ra_cache_count > 0)
+		ra_link_reset = true;
+}
 
 int init_router_discovery_relay(const struct relayd_config *relayd_config)
 {
@@ -110,8 +184,17 @@ int init_router_discovery_relay(const struct relayd_config *relayd_config)
 				IPV6_ADD_MEMBERSHIP, &an, sizeof(an));
 	}
 
+	ra_seen_count = 0;
+	ra_last_router_lifetime_be = 0;
+	ra_last_flags = 0;
 	if (config->send_router_solicitation)
 		forward_router_solicitation(&config->master);
+
+	if (!config->enable_router_discovery_server &&
+			config->enable_router_discovery_relay && ra_cache_count > 0) {
+		stale_ra_timer.cb = stale_ra_timer_cb;
+		uloop_timeout_set(&stale_ra_timer, RELAYD_STALE_RA_CHECK_MS);
+	}
 
 	if (config->slavecount > 0 && (config->enable_router_discovery_relay ||
 			config->enable_router_discovery_server)) {
@@ -132,6 +215,7 @@ error:
 
 void deinit_router_discovery_relay(void)
 {
+	uloop_timeout_cancel(&stale_ra_timer);
 	if (!config)
 		return;
 
@@ -226,12 +310,13 @@ static void unbind_icmp6_socket(void)
 
 
 // Event handler for incoming ICMPv6 packets
-static void handle_icmpv6(_unused void *addr, void *data, size_t len,
+static void handle_icmpv6(void *addr, void *data, size_t len,
 		struct relayd_interface *iface)
 {
+	const struct sockaddr_in6 *from = addr;
 	struct icmp6_hdr *hdr;
 
-	if (!iface || len < sizeof(*hdr))
+	if (!iface || !from || len < sizeof(*hdr))
 		return;
 	hdr = data;
 	if (hdr->icmp6_type == ND_ROUTER_ADVERT &&
@@ -244,7 +329,7 @@ static void handle_icmpv6(_unused void *addr, void *data, size_t len,
 	} else { // Relay mode
 		if (hdr->icmp6_type == ND_ROUTER_ADVERT
 				&& iface == &config->master)
-			forward_router_advertisement(data, len);
+			forward_router_advertisement(data, len, &from->sin6_addr);
 		else if (hdr->icmp6_type == ND_ROUTER_SOLICIT
 				&& iface != &config->master)
 			forward_router_solicitation(&config->master);
@@ -531,20 +616,408 @@ static void forward_router_solicitation(const struct relayd_interface *iface)
 }
 
 
-static void forward_router_advertisement(uint8_t *data, size_t len)
+static void ipv6_apply_prefix_mask(struct in6_addr *addr, uint8_t prefix_len)
+{
+	uint8_t full_bytes;
+	uint8_t rem_bits;
+
+	if (prefix_len >= 128)
+		return;
+	full_bytes = prefix_len / 8;
+	rem_bits = prefix_len % 8;
+	if (rem_bits > 0) {
+		addr->s6_addr[full_bytes] &= (uint8_t)(0xffU << (8 - rem_bits));
+		full_bytes++;
+	}
+	if (full_bytes < 16)
+		memset(&addr->s6_addr[full_bytes], 0, 16 - full_bytes);
+}
+
+static bool ipv6_prefix_matches(const struct in6_addr *masked_prefix,
+		uint8_t prefix_len, const struct in6_addr *cand)
+{
+	struct in6_addr tmp = *cand;
+
+	ipv6_apply_prefix_mask(&tmp, prefix_len);
+	return IN6_ARE_ADDR_EQUAL(masked_prefix, &tmp);
+}
+
+static bool ipv6_is_relayed_prefix_candidate(const struct in6_addr *addr,
+		uint8_t prefix_len)
+{
+	return prefix_len > 0 && prefix_len <= 128 &&
+			!IN6_IS_ADDR_UNSPECIFIED(addr) &&
+			!IN6_IS_ADDR_LOOPBACK(addr) &&
+			!IN6_IS_ADDR_LINKLOCAL(addr) &&
+			!IN6_IS_ADDR_MULTICAST(addr);
+}
+
+static bool ra_item_same(const struct cached_ra_item *a,
+		const struct cached_ra_item *b)
+{
+	return a->kind == b->kind && a->prefix_len == b->prefix_len &&
+			IN6_ARE_ADDR_EQUAL(&a->addr, &b->addr);
+}
+
+static bool ra_item_list_contains(const struct cached_ra_item *list,
+		size_t count, const struct cached_ra_item *key)
+{
+	for (size_t i = 0; i < count; ++i) {
+		if (ra_item_same(&list[i], key))
+			return true;
+	}
+	return false;
+}
+
+static void ra_item_list_add(struct cached_ra_item *list, size_t *count,
+		size_t max_count, const struct cached_ra_item *item)
+{
+	for (size_t i = 0; i < *count; ++i) {
+		if (ra_item_same(&list[i], item)) {
+			list[i].flags = item->flags;
+			return;
+		}
+	}
+	if (*count < max_count)
+		list[(*count)++] = *item;
+}
+
+static void ra_cache_remove_at(size_t index)
+{
+	ra_cache[index] = ra_cache[--ra_cache_count];
+}
+
+static void ra_cache_insert(const struct cached_ra_item *item)
+{
+	for (size_t i = 0; i < ra_cache_count; ++i) {
+		if (ra_item_same(&ra_cache[i], item) &&
+				IN6_ARE_ADDR_EQUAL(&ra_cache[i].router, &item->router)) {
+			ra_cache[i].flags = item->flags;
+			return;
+		}
+	}
+	if (ra_cache_count >= ARRAY_SIZE(ra_cache)) {
+		if (!ra_cache_full_logged) {
+			syslog(LOG_WARNING, "RA relay cache full (%zu entries); further "
+					"upstream prefixes will not be tracked for deprecation",
+					ARRAY_SIZE(ra_cache));
+			ra_cache_full_logged = true;
+		}
+		return;
+	}
+	ra_cache[ra_cache_count++] = *item;
+}
+
+static bool ra_router_seen(const struct in6_addr *router)
+{
+	for (size_t i = 0; i < ra_seen_count; ++i) {
+		if (IN6_ARE_ADDR_EQUAL(&ra_seen_routers[i], router))
+			return true;
+	}
+	return false;
+}
+
+static void ra_mark_router_seen(const struct in6_addr *router)
+{
+	if (!ra_router_seen(router) && ra_seen_count < ARRAY_SIZE(ra_seen_routers))
+		ra_seen_routers[ra_seen_count++] = *router;
+}
+
+static ssize_t get_master_addrs(struct relayd_ipaddr *addrs, size_t max_count)
+{
+	ssize_t cnt = 0;
+
+	if (config && config->master.ifindex > 0) {
+		cnt = relayd_get_interface_addresses(config->master.ifindex,
+				addrs, max_count);
+		if (cnt < 0)
+			cnt = 0;
+	}
+	return cnt;
+}
+
+static bool master_has_preferred_prefix(const struct relayd_ipaddr *addrs,
+		ssize_t addr_cnt, const struct in6_addr *prefix, uint8_t prefix_len)
+{
+	for (ssize_t i = 0; i < addr_cnt; ++i) {
+		if (addrs[i].preferred > 0 &&
+				ipv6_prefix_matches(prefix, prefix_len, &addrs[i].addr))
+			return true;
+	}
+	return false;
+}
+
+static bool master_has_any_preferred(const struct relayd_ipaddr *addrs,
+		ssize_t addr_cnt)
+{
+	for (ssize_t i = 0; i < addr_cnt; ++i) {
+		if (addrs[i].preferred > 0)
+			return true;
+	}
+	return false;
+}
+
+static void send_deprecation_chunk(uint8_t base_flags,
+		uint16_t router_lifetime_be, const struct cached_ra_item *items,
+		size_t count)
+{
+	struct {
+		struct nd_router_advert h;
+		struct icmpv6_opt lladdr;
+	} __packed head = {
+		.h = {{.icmp6_type = ND_ROUTER_ADVERT, .icmp6_code = 0}, 0, 0},
+		.lladdr = {ND_OPT_SOURCE_LINKADDR, 1, {0}},
+	};
+	struct nd_opt_prefix_info pios[RELAYD_DEPRECATION_CHUNK];
+	struct ra_rio_opt rios[RELAYD_DEPRECATION_CHUNK];
+	struct {
+		struct ra_rdnss_hdr hdr;
+		struct in6_addr addrs[RELAYD_DEPRECATION_CHUNK];
+	} __packed rdnss;
+	size_t pio_cnt = 0, rio_cnt = 0, rdnss_cnt = 0;
+	struct sockaddr_in6 all_nodes = {AF_INET6, 0, 0, ALL_IPV6_NODES, 0};
+
+	memset(pios, 0, sizeof(pios));
+	memset(rios, 0, sizeof(rios));
+	memset(&rdnss, 0, sizeof(rdnss));
+
+	for (size_t i = 0; i < count; ++i) {
+		const struct cached_ra_item *it = &items[i];
+		char buf[INET6_ADDRSTRLEN];
+
+		if (!inet_ntop(AF_INET6, &it->addr, buf, sizeof(buf)))
+			buf[0] = '\0';
+
+		if (it->kind == RA_ITEM_PIO) {
+			struct nd_opt_prefix_info *p = &pios[pio_cnt++];
+
+			p->nd_opt_pi_type = ND_OPT_PREFIX_INFORMATION;
+			p->nd_opt_pi_len = 4;
+			p->nd_opt_pi_prefix_len = it->prefix_len;
+			p->nd_opt_pi_flags_reserved = it->flags;
+			p->nd_opt_pi_valid_time = 0;
+			p->nd_opt_pi_preferred_time = 0;
+			p->nd_opt_pi_prefix = it->addr;
+			syslog(LOG_NOTICE, "Deprecating stale IPv6 prefix %s/%u downstream",
+					buf, it->prefix_len);
+		} else if (it->kind == RA_ITEM_RIO) {
+			struct ra_rio_opt *r = &rios[rio_cnt++];
+
+			r->type = ND_OPT_ROUTE_INFO;
+			r->len = 3;
+			r->prefix_len = it->prefix_len;
+			r->flags = it->flags;
+			r->lifetime = 0;
+			r->prefix = it->addr;
+			syslog(LOG_NOTICE, "Deprecating stale IPv6 route %s/%u downstream",
+					buf, it->prefix_len);
+		} else if (it->kind == RA_ITEM_RDNSS) {
+			rdnss.addrs[rdnss_cnt++] = it->addr;
+			syslog(LOG_NOTICE, "Deprecating stale IPv6 DNS server %s downstream",
+					buf);
+		}
+	}
+
+	size_t rdnss_len = 0;
+	if (rdnss_cnt > 0) {
+		rdnss.hdr.type = ND_OPT_RECURSIVE_DNS;
+		rdnss.hdr.len = (uint8_t)(1 + 2 * rdnss_cnt);
+		rdnss.hdr.lifetime = 0;
+		rdnss_len = sizeof(rdnss.hdr) + rdnss_cnt * sizeof(struct in6_addr);
+	}
+
+	head.h.nd_ra_flags_reserved = base_flags | ND_RA_FLAG_PROXY;
+	if (config->enable_dhcpv6_server)
+		head.h.nd_ra_flags_reserved |= ND_RA_FLAG_OTHER;
+	head.h.nd_ra_router_lifetime = router_lifetime_be;
+
+	struct iovec iov[4] = {
+		{&head, sizeof(head)},
+		{pios, pio_cnt * sizeof(pios[0])},
+		{rios, rio_cnt * sizeof(rios[0])},
+		{&rdnss, rdnss_len},
+	};
+
+	for (size_t i = 0; i < config->slavecount; ++i) {
+		memcpy(head.lladdr.data, config->slaves[i].mac, ETH_ALEN);
+		bind_icmp6_socket(&config->slaves[i]);
+		relayd_forward_packet(router_discovery_event.socket,
+				&all_nodes, iov, 4, &config->slaves[i]);
+		unbind_icmp6_socket();
+	}
+}
+
+static void send_deprecation_ra(uint8_t base_flags, uint16_t router_lifetime_be,
+		const struct cached_ra_item *items, size_t count)
+{
+	if (!config || router_discovery_event.socket < 0)
+		return;
+	for (size_t off = 0; off < count; off += RELAYD_DEPRECATION_CHUNK) {
+		size_t n = count - off;
+
+		if (n > RELAYD_DEPRECATION_CHUNK)
+			n = RELAYD_DEPRECATION_CHUNK;
+		send_deprecation_chunk(base_flags, router_lifetime_be, &items[off], n);
+	}
+}
+
+/*
+ * Runs once per runtime start (RELAYD_STALE_RA_CHECK_MS after the initial RS).
+ * Items advertised by routers that have spoken since this start are owned by
+ * forward_router_advertisement(); everything else is checked here:
+ *  - after an interface link reset (hotspot switch), anything not
+ *    re-advertised is stale even if the kernel kept the old SLAAC address;
+ *  - otherwise only items the upstream no longer backs are deprecated.
+ */
+static void stale_ra_timer_cb(_unused struct uloop_timeout *timeout)
+{
+	struct relayd_ipaddr master_addrs[RELAYD_MAX_CACHED_RA_ITEMS];
+	struct cached_ra_item dep[RELAYD_MAX_CACHED_RA_ITEMS];
+	size_t dep_cnt = 0;
+	bool link_reset = ra_link_reset;
+	bool master_preferred;
+	ssize_t master_cnt;
+	uint16_t lifetime_be;
+	uint8_t flags = 0;
+
+	ra_link_reset = false;
+	if (!config || config->enable_router_discovery_server ||
+			!config->enable_router_discovery_relay)
+		return;
+
+	master_cnt = get_master_addrs(master_addrs, ARRAY_SIZE(master_addrs));
+	master_preferred = master_has_any_preferred(master_addrs, master_cnt);
+
+	for (size_t i = 0; i < ra_cache_count;) {
+		const struct cached_ra_item *it = &ra_cache[i];
+		bool stale;
+
+		if (ra_router_seen(&it->router)) {
+			++i;
+			continue;
+		}
+		if (link_reset)
+			stale = true;
+		else if (it->kind == RA_ITEM_PIO)
+			stale = !master_has_preferred_prefix(master_addrs, master_cnt,
+					&it->addr, it->prefix_len);
+		else
+			stale = !master_preferred;
+
+		if (!stale) {
+			++i;
+			continue;
+		}
+		if (dep_cnt < ARRAY_SIZE(dep))
+			dep[dep_cnt++] = *it;
+		ra_cache_remove_at(i);
+	}
+	if (dep_cnt == 0)
+		return;
+
+	if (ra_seen_count > 0) {
+		lifetime_be = ra_last_router_lifetime_be;
+		flags = ra_last_flags;
+	} else if (link_reset) {
+		lifetime_be = 0;
+	} else {
+		lifetime_be = (master_preferred && fp_route &&
+				parse_routes(master_addrs, master_cnt)) ?
+				htons(MaxRtrAdvInterval) : 0;
+	}
+	send_deprecation_ra(flags, lifetime_be, dep, dep_cnt);
+}
+
+
+static void forward_router_advertisement(uint8_t *data, size_t len,
+		const struct in6_addr *router)
 {
 	struct nd_router_advert *adv = (struct nd_router_advert *)data;
 	uint8_t *end = data + len;
 	uint8_t *mac_ptr = NULL;
 	bool has_rdnss = false;
+	bool track_rdnss = !config->always_rewrite_dns;
+	struct cached_ra_item cur_active[RELAYD_MAX_CACHED_RA_ITEMS];
+	struct cached_ra_item cur_zero[RELAYD_MAX_CACHED_RA_ITEMS];
+	struct cached_ra_item dep[RELAYD_MAX_CACHED_RA_ITEMS];
+	size_t active_cnt = 0, zero_cnt = 0, dep_cnt = 0;
 
 	struct icmpv6_opt *opt;
 	icmpv6_for_each_option(opt, &adv[1], end) {
 		if (opt->type == ND_OPT_SOURCE_LINKADDR && opt->len == 1) {
 			mac_ptr = opt->data;
+		} else if (opt->type == ND_OPT_PREFIX_INFORMATION && opt->len == 4) {
+			const struct nd_opt_prefix_info *pi =
+					(const struct nd_opt_prefix_info *)opt;
+			struct cached_ra_item item = {
+				.router = *router,
+				.addr = pi->nd_opt_pi_prefix,
+				.kind = RA_ITEM_PIO,
+				.prefix_len = pi->nd_opt_pi_prefix_len,
+				.flags = pi->nd_opt_pi_flags_reserved &
+						(ND_OPT_PI_FLAG_ONLINK | ND_OPT_PI_FLAG_AUTO),
+			};
+
+			if (!ipv6_is_relayed_prefix_candidate(&item.addr, item.prefix_len))
+				continue;
+			ipv6_apply_prefix_mask(&item.addr, item.prefix_len);
+			if (pi->nd_opt_pi_preferred_time != 0 &&
+					pi->nd_opt_pi_valid_time != 0)
+				ra_item_list_add(cur_active, &active_cnt,
+						ARRAY_SIZE(cur_active), &item);
+			else
+				ra_item_list_add(cur_zero, &zero_cnt,
+						ARRAY_SIZE(cur_zero), &item);
+		} else if (opt->type == ND_OPT_ROUTE_INFO &&
+				opt->len >= 1 && opt->len <= 3) {
+			struct cached_ra_item item = {
+				.router = *router,
+				.kind = RA_ITEM_RIO,
+				.prefix_len = opt->data[0],
+				.flags = opt->data[1],
+			};
+			uint32_t lft_be;
+			size_t pbytes = (size_t)(opt->len - 1) * 8;
+
+			memcpy(&lft_be, &opt->data[2], sizeof(lft_be));
+			if (pbytes > 0)
+				memcpy(&item.addr, &opt->data[6], pbytes);
+			if (!ipv6_is_relayed_prefix_candidate(&item.addr, item.prefix_len))
+				continue;
+			ipv6_apply_prefix_mask(&item.addr, item.prefix_len);
+			if (lft_be != 0)
+				ra_item_list_add(cur_active, &active_cnt,
+						ARRAY_SIZE(cur_active), &item);
+			else
+				ra_item_list_add(cur_zero, &zero_cnt,
+						ARRAY_SIZE(cur_zero), &item);
 		} else if (opt->type == ND_OPT_RECURSIVE_DNS && opt->len >= 3 &&
 				((opt->len - 1) % 2) == 0) {
+			uint32_t lft_be;
+			size_t count = (size_t)(opt->len - 1) / 2;
+			const uint8_t *addrs = &opt->data[6];
+
 			has_rdnss = true;
+			if (!track_rdnss)
+				continue;
+			memcpy(&lft_be, &opt->data[2], sizeof(lft_be));
+			for (size_t j = 0; j < count; ++j) {
+				struct cached_ra_item item = {
+					.router = *router,
+					.kind = RA_ITEM_RDNSS,
+					.prefix_len = 128,
+				};
+
+				memcpy(&item.addr, addrs + j * 16, sizeof(item.addr));
+				if (!ipv6_is_relayed_prefix_candidate(&item.addr, 128))
+					continue;
+				if (lft_be != 0)
+					ra_item_list_add(cur_active, &active_cnt,
+							ARRAY_SIZE(cur_active), &item);
+				else
+					ra_item_list_add(cur_zero, &zero_cnt,
+							ARRAY_SIZE(cur_zero), &item);
+			}
 		}
 	}
 
@@ -587,4 +1060,52 @@ static void forward_router_advertisement(uint8_t *data, size_t len)
 				&all_nodes, &iov, 1, &config->slaves[i]);
 		unbind_icmp6_socket();
 	}
+
+	ra_mark_router_seen(router);
+	ra_last_router_lifetime_be = adv->nd_ra_router_lifetime;
+	ra_last_flags = adv->nd_ra_flags_reserved &
+			(ND_RA_FLAG_MANAGED | ND_RA_FLAG_OTHER |
+			 ND_RA_PREF_HIGH | ND_RA_PREF_LOW);
+
+	/*
+	 * Deprecate items this same router advertised before but no longer
+	 * does. Prefixes still backed by a preferred address on the upstream
+	 * interface are kept, since routers may split PIOs across several RAs.
+	 * Items announced by other routers on the upstream link are untouched.
+	 */
+	struct relayd_ipaddr master_addrs[RELAYD_MAX_CACHED_RA_ITEMS];
+	ssize_t master_cnt = -1;
+
+	for (size_t i = 0; i < ra_cache_count;) {
+		const struct cached_ra_item *it = &ra_cache[i];
+
+		if (!IN6_ARE_ADDR_EQUAL(&it->router, router) ||
+				ra_item_list_contains(cur_active, active_cnt, it)) {
+			++i;
+			continue;
+		}
+		if (ra_item_list_contains(cur_zero, zero_cnt, it)) {
+			ra_cache_remove_at(i);
+			continue;
+		}
+		if (it->kind == RA_ITEM_PIO) {
+			if (master_cnt < 0)
+				master_cnt = get_master_addrs(master_addrs,
+						ARRAY_SIZE(master_addrs));
+			if (master_has_preferred_prefix(master_addrs, master_cnt,
+					&it->addr, it->prefix_len)) {
+				++i;
+				continue;
+			}
+		}
+		if (dep_cnt < ARRAY_SIZE(dep))
+			dep[dep_cnt++] = *it;
+		ra_cache_remove_at(i);
+	}
+	for (size_t i = 0; i < active_cnt; ++i)
+		ra_cache_insert(&cur_active[i]);
+
+	if (dep_cnt > 0)
+		send_deprecation_ra(ra_last_flags, adv->nd_ra_router_lifetime,
+				dep, dep_cnt);
 }

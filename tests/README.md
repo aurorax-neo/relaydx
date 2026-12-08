@@ -11,7 +11,10 @@ cmake -S . -B build -DRELAYDX_NETWORK_TESTING=ON
 sudo ctest --test-dir build --output-on-failure
 ```
 
-The scripts cover RA relay, DHCPv6 IA_NA, and DHCPv6 IA_PD end-to-end paths.
+The scripts cover RA relay, DHCPv6 IA_NA, DHCPv6 IA_PD, and hotspot/subnet
+switching (`hotspot-switch-e2e.sh`: IPv6 link-local DAD readiness, netlink
+debounce, RA prefix/RDNSS deprecation, NDP mirrored GUA cleanup, and
+`--arp-subnet4`) end-to-end paths.
 They use `RELAYDX_BIN` when set; otherwise they default to the Debian VM path
 used by the project integration environment. The DHCPv6 helper programs used
 by the VM suite are kept in the integration harness because they are test

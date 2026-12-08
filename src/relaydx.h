@@ -32,6 +32,7 @@
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
 #define RELAYD_BUFFER_SIZE 8192
 #define RELAYD_MAX_PREFIXES 8
+#define RELAYD_MAX_IPV4_SUBNETS 16
 #define RELAYD_MAX_IPV4_HOSTS 1024
 #define RELAYD_MAX_PENDING_ROUTES 1024
 
@@ -77,6 +78,12 @@ struct relayd_ipaddr {
 	uint32_t valid;
 };
 
+struct relayd_ipv4_subnet {
+	uint32_t net;
+	uint32_t mask;
+	uint8_t prefixlen;
+};
+
 struct relayd_interface {
 	struct list_head list;
 	char ifname[IFNAMSIZ];
@@ -97,6 +104,8 @@ struct relayd_interface {
 
 	/* IPv6 state */
 	bool external;
+	bool global6_cached;
+	bool has_global6;
 	struct relayd_event timer_rs;
 	struct list_head pd_assignments;
 	struct relayd_ipaddr pd_addr[RELAYD_MAX_PREFIXES];
@@ -138,6 +147,7 @@ struct relayd_config {
 	int route_table4;
 	uint8_t local_addr4[4];
 	bool local_addr4_valid;
+	char arp_subnet4_ifname[IFNAMSIZ];
 
 	bool enable_router_discovery_relay;
 	bool enable_router_discovery_server;
@@ -188,6 +198,9 @@ ssize_t relayd_forward_packet(int socket, struct sockaddr_in6 *dest,
 		const struct relayd_interface *iface);
 ssize_t relayd_get_interface_addresses(int ifindex,
 		struct relayd_ipaddr *addrs, size_t cnt);
+int relayd_get_interface_linklocal(int ifindex, struct in6_addr *out);
+ssize_t relayd_get_ipv4_subnets(int ifindex,
+		struct relayd_ipv4_subnet *subnets, size_t max_subnets);
 int relayd_get_interface_dns_address(const struct relayd_config *config,
 		const struct relayd_interface *iface, struct in6_addr *out);
 struct relayd_interface *relayd_get_interface_by_name(const char *name);
@@ -208,9 +221,13 @@ ssize_t relayd_dns_decode_name(const uint8_t *message, const uint8_t *end,
 typedef void (*relayd_link_event_cb)(bool available, bool address_change,
 		void *context);
 int relayd_link_watch_init(const char *const *ifnames, size_t count,
+		const struct relayd_config *config, const char *master_ifname,
 		relayd_link_event_cb callback, void *context);
 void relayd_link_watch_done(void);
+void relayd_link_watch_sync(void);
+bool relayd_link_watch_addr_changed(void);
 bool relayd_interfaces_ready(const char *const *ifnames, size_t count,
+		const struct relayd_config *config, const char *master_ifname,
 		char *unavailable, size_t unavailable_size);
 
 void relayd_setup_route(const struct in6_addr *addr, int prefixlen,
@@ -253,6 +270,8 @@ int init_router_discovery_relay(const struct relayd_config *relayd_config);
 int init_dhcpv6_relay(const struct relayd_config *relayd_config);
 int init_ndp_proxy(const struct relayd_config *relayd_config);
 void deinit_router_discovery_relay(void);
+void reset_router_discovery_relay_cache(void);
+void router_discovery_relay_note_link_reset(void);
 void deinit_dhcpv6_relay(void);
 void deinit_ndp_proxy(void);
 

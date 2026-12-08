@@ -10,16 +10,16 @@
 
 ## 功能
 
-- IPv4 ARP 代理与主机路由管理
-- IPv4 DHCP 与广播转发
-- IPv6 路由通告中继或服务器模式
-- DHCPv6 中继或服务器模式，含 IA_NA 与前缀委托
-- IPv6 邻居发现代理，以及可选的路由学习
-- 内置接口热插拔、载波和 IPv4 地址监视
+- IPv4 ARP 代理、主机路由管理与上游子网过滤
+- IPv4 DHCP 与二层广播转发
+- IPv6 路由通告（RA）中继（含切热点旧前缀自动废弃）或服务器模式
+- DHCPv6 中继或服务器模式，含 IA_NA 与前缀委托（IA_PD）
+- IPv6 邻居发现（NDP）代理与路由学习
+- 内置接口热插拔、载波、IPv6 DAD 就绪及 IPv4/IPv6 地址防抖监视
 
 该守护进程仅支持 Linux，必须以 root 运行，因为它使用原始套接字和 rtnetlink。
 默认会为每个已启用的地址族打开内核转发。IPv6 中继模式下，会在打开全局 IPv6
-转发之前把上游接口的 `accept_ra` 设为 `2`，以便继续接受上游路由通告。
+转发之前把上游接口（`-u`）的 `accept_ra` 设为 `2`，以便继续接受上游路由通告。
 
 ## 构建
 
@@ -37,7 +37,7 @@ sudo cmake --install cmake-build-linux --prefix /usr
 可使用以下命令下载并安装：
 
 ```sh
-VERSION=v0.1.5
+VERSION=v0.2.0
 TARGET=x86_64-unknown-linux-musl
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz.sha256"
@@ -58,7 +58,7 @@ TARGET=aarch64-unknown-linux-musl
 每个压缩包只有一个顶层目录，内部为简单的平铺结构：
 
 ```text
-relaydx-v0.1.5-x86_64-unknown-linux-musl/
+relaydx-v0.2.0-x86_64-unknown-linux-musl/
 ├── relaydx
 ├── relaydx.service
 ├── relaydx.default
@@ -91,7 +91,7 @@ sudo relaydx-update
 安装指定版本：
 
 ```sh
-sudo relaydx-update v0.1.5
+sudo relaydx-update v0.2.0
 ```
 
 如果 GitHub 访问较慢或被拦截，可使用会给 GitHub URL 加前缀的加速镜像，
@@ -99,7 +99,7 @@ sudo relaydx-update v0.1.5
 
 ```sh
 sudo relaydx-update --mirror https://ghfast.top
-sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.1.5
+sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.0
 ```
 
 也可以写进 `/etc/default/relaydx`：
@@ -120,11 +120,11 @@ SHA256 文件，校验后安装，保留 `/etc/default/relaydx`，并且只在�
 也不重启服务。更新需要 `curl`、`sha256sum`、`tar` 和有效的系统 CA 证书。
 
 推送与 `version.txt` 一致且在 `CHANGELOG.md` 中包含非空版本段落的 SemVer tag
-（例如 `v0.1.5`）会触发 `.github/workflows/release.yml`。工作流会先完成版本与
-变更日志门禁校验，再构建两个目标平台的静态 musl 归档包、生成 SHA256（含单包
-`*.sha256` 与汇总 `checksums.txt`）、发布 GitHub Release，并以零 QEMU 模式构建推送
-`linux/amd64` 与 `linux/arm64` 多架构 GHCR 容器镜像。若对应版本的两个归档制品已上传且
-未指定 `force_build`，工作流会自动同步 `CHANGELOG.md` 说明并短路跳过重复编译。
+会触发 `.github/workflows/release.yml`。工作流会先完成版本与变更日志门禁校验，
+再构建两个目标平台的静态 musl 归档包、生成 SHA256（含单包 `*.sha256` 与汇总
+`checksums.txt`）、发布 GitHub Release，并以零 QEMU 模式构建推送 `linux/amd64`
+与 `linux/arm64` 多架构 GHCR 容器镜像。若对应版本的两个归档制品已上传且未指定
+`force_build`，工作流会自动同步 `CHANGELOG.md` 说明并短路跳过重复编译。
 
 ## Docker 部署
 
@@ -147,12 +147,11 @@ docker run -d --name relaydx \
     --cap-add NET_RAW \
     -v /proc/sys/net:/proc/sys/net:rw \
     ghcr.io/aurorax-neo/relaydx:latest \
-    -4 -6 -M wan0 -I wan0 -I lan0 --broadcast4 --dhcp4
+    -4 -6 -u wan0 -d lan0 --dhcp4 --bcast4 --arp-subnet4
 ```
 
 若容器内保持 `/proc/sys` 只读，请先在宿主机配置好转发相关的 sysctl（见
-**转发所需的内核与防火墙配置**），并在启动参数末尾追加
-`--no-forwarding-setup`：
+**转发所需的内核与防火墙配置**），并在启动参数末尾追加 `--no-sysctl`：
 
 ```sh
 docker run -d --name relaydx \
@@ -161,7 +160,7 @@ docker run -d --name relaydx \
     --cap-add NET_ADMIN \
     --cap-add NET_RAW \
     ghcr.io/aurorax-neo/relaydx:latest \
-    -4 -6 -M wan0 -I wan0 -I lan0 --broadcast4 --dhcp4 --no-forwarding-setup
+    -4 -6 -u wan0 -d lan0 --dhcp4 --bcast4 --arp-subnet4 --no-sysctl
 ```
 
 使用 Docker Compose 或本地源码构建时，先修改 `compose.yaml` 中的上下游接口名，
@@ -177,53 +176,93 @@ docker compose up -d --build
 
 ## 快速开始
 
-在上游和下游接口之间同时中继 IPv4 与 IPv6：
+在上游和下游接口之间同时中继 IPv4 与 IPv6（切热点换网段时按 `wan0` 当前子网过滤旧 ARP）：
 
 ```sh
-relaydx -4 -6 -M wan0 -I wan0 -I lan0 --dhcp4
+relaydx -4 -6 -u wan0 -d lan0 --dhcp4 --bcast4 --arp-subnet4
 ```
 
-IPv4 中继，加上 IPv6 RA/DHCPv6 服务器模式：
+`wan0` 与 `guest0` 之间做 IPv4 中继，同时仅在 `guest0` 提供 IPv6 RA/DHCPv6 服务器：
 
 ```sh
-relaydx -4 --server6 -M . -I lan0 -i guest0 --dhcp4
+relaydx -4 --server6 -u wan0 -d guest0 --dhcp4
 ```
 
-仅 IPv4 的双接口中继，并允许本机访问被中继网络：
+仅 IPv4 双接口中继，并允许宿主机访问被中继网络：
 
 ```sh
-relaydx -4 -I wlan0 -I br-lan --broadcast4 --dhcp4 --local4 192.168.1.2
+relaydx -4 -u wlan0 -d br-lan --dhcp4 --bcast4 --local4 192.168.1.2
 ```
 
-IPv6 NDP 代理，下游为外部接口：
+IPv6 中继，且将下游 `lan0` 设为 NDP 外部接口（仅响应 DAD）：
 
 ```sh
-relaydx -6 -M wan0 -i wan0 -i '~lan0'
+relaydx -6 -u wan0 -d lan0 --ndp-external6 lan0
 ```
 
-IPv6 服务器：改写 DNS、静态 IA_NA，以及租约钩子：
+纯下游 IPv6 服务器：改写 DNS、分配静态 IA_NA、输出租约文件并触发回调：
 
 ```sh
-relaydx --server6 -M . -i lan0 \
-    --rewrite-dns6=fd00:53::1 \
-    --lease6 000100012b3c4d5e001122334455:00000001 \
-    --state6 /var/lib/relaydx/leases,/usr/local/sbin/relaydx-lease-hook
+relaydx --server6 -d lan0 \
+    --dns6 fd00:53::1 \
+    --static-lease6 000100012b3c4d5e001122334455:00000001 \
+    --lease-file6 /var/lib/relaydx/leases \
+    --lease-hook6 /usr/local/sbin/relaydx-lease-hook
 ```
 
-前台调试：
+前台调试运行：
 
 ```sh
-relaydx -vv -4 -6 -M wan0 -I wan0 -I lan0 --dhcp4
+relaydx -vv -4 -6 -u wan0 -d lan0 --dhcp4
 ```
+
+## 从 0.1.x 迁移
+
+命令行已围绕一个上游（`-u`）和一个或多个下游（`-d`）接口重新设计，每个网卡只需写一次：
+
+```sh
+# 0.1.x
+relaydx -4 -6 -M wls224 -I wls224 -I ens256 --broadcast4 --dhcp4
+# 现在
+relaydx -4 -6 -u wls224 -d ens256 --bcast4 --dhcp4
+```
+
+| 0.1.x | 现在 |
+|-------|------|
+| `-M IFACE`、`--master6 IFACE` | `-u IFACE` |
+| `-M .`（无上游的 IPv6 服务器） | 不传 `-u` |
+| `-I IFACE`、`--managed-interface IFACE` | `-u IFACE` 或 `-d IFACE` |
+| `-i IFACE`、`--interface IFACE` | `-u`/`-d IFACE` 加 `--no-host-route4 IFACE` |
+| `-i '~IFACE'` | `-d IFACE --ndp-external6 IFACE` |
+| `-d`、`--daemon` | `--daemon`（`-d` 现为 `--downstream`） |
+| `--broadcast4` | `--bcast4` |
+| `--timeout4 SEC` | `--arp-timeout4 SEC` |
+| `--no-dhcp4-parse` | `--no-dhcp4-router` |
+| `--ndp6` | `--ndp6 relay` |
+| `--rs6` | `--ra6 relay` 时自动发送 |
+| `--learn-routes6` | NDP 中继默认开启（`--no-ndp-route6` 关闭） |
+| `--rewrite-dns6`、`--rewrite-dns6=ADDR` | `--dns6 local`、`--dns6 ADDR` |
+| `--ra-managed6 0\|1\|2` | `--ra-mode6 slaac\|both\|dhcp` |
+| `--ra-preference6 LEVEL` | `--ra-pref6 LEVEL` |
+| `--ra-not-onlink6` | `--ra-offlink6` |
+| `--always-default6` | `--ra-ula-default6` |
+| `--deprecate-ula6` | `--ra-deprecate-ula6` |
+| `--state6 FILE[,CMD]` | `--lease-file6 FILE [--lease-hook6 CMD]` |
+| `--lease6 DUID:VALUE` | `--static-lease6 DUID:HEX` |
+| `--static-ndp6 P/L:IF` | `--ndp-prefix6 P/L:IF` |
+| `--no-interface-watch` | `--no-watch` |
+| `--no-forwarding-setup` | `--no-sysctl` |
+
+遇到已移除的参数时，`relaydx` 会给出对应的新参数并以状态码 `1` 退出；随附的 systemd 单元在状态码 `1` 时不会自动重启（`RestartPreventExitStatus=1`）。`install.sh` 与 `relaydx-update` 会在 `/etc/default/relaydx` 仍含旧参数时给出警告，且 `relaydx-update` 在该文件更新前不会重启正在运行的服务。
 
 ## 命令行
 
 ```text
-relaydx [options] {-i|-I} IFACE [{-i|-I} IFACE ...]
+relaydx [options] [-u IFACE] -d IFACE [-d IFACE ...]
 ```
 
-必须以 root 运行。至少启用一个地址族（`-4`、`-6`、`--server6`，或单独的
-IPv6 功能选项）。至少需要一个接口。IPv4 中继需要两个或更多接口。
+必须以 root 运行。至少启用一个地址族（`-4`、`-6`、`--server6`，或任一具体
+IPv4/IPv6 功能选项）。
 
 ```sh
 relaydx --help
@@ -231,19 +270,21 @@ relaydx --help
 
 ### 调用规则
 
-- 未知选项、多余的非选项参数，或缺少地址族/接口时，打印帮助并以状态码 `1` 退出。
-- 接口名是 Linux 设备名，最长 15 个字符（`IFNAMSIZ - 1`）。
-- 同一接口可以出现多次，相关标志会合并。
-- GNU getopt 会重排参数，选项和接口可以交错书写。
-- 可选参数必须使用 `=` 形式（`--rewrite-dns6=ADDR`）。空格分隔的值会被当成独立参数并拒绝。
-- 选项按命令行出现顺序生效。同时给出 `-6` 与 `--server6` 时，重叠项以后出现的为准。
+- 未知选项、多余位置参数，或缺少地址族/接口时，输出错误或帮助并以状态码 `1` 退出。
+- 接口名是 Linux 网卡设备名，最长 15 个字符（`IFNAMSIZ - 1`）。
+- 所有带值参数均支持 `--opt VALUE`（空格）或 `--opt=VALUE` 两种写法，无特殊符号限制。
+- 只允许一个 `-u`；`-d` 可重复。
+- 所属功能未启用时，相关选项会直接报错而不是被静默忽略（例如未启用 DHCPv6 服务器时使用 `--lease-file6`、未启用 RA 服务器时使用 `--ra-mode6`、未启用 NDP 中继时使用 `--ndp-prefix6`、未启用 `-4` 时使用 `--arp-timeout4`、未启用 `--dhcp4` 时使用 `--no-dhcp4-router`）。
+- 已移除的 0.1.x 参数（`-M`、`-i`、`-I`、`--broadcast4`、`--state6` 等）会提示对应的新参数，见 **从 0.1.x 迁移**。
+- 选项按命令行顺序生效。同时给出 `-6` 与 `--server6` 时重叠项以后者为准，并可继续用
+  `--ra6` / `--dhcp6` / `--ndp6` 微调单项：
 
 ```sh
-# NDP + RA 中继，但关闭 DHCPv6
-relaydx -6 --dhcp6 off -M wan0 -i wan0 -i lan0
+# 启用 IPv6 RA + NDP 中继，但关闭 DHCPv6
+relaydx -6 --dhcp6 off -u wan0 -d lan0
 
-# IPv6 服务器，再对真实上游打开 NDP
-relaydx --server6 --ndp6 -M wan0 -I wan0 -I lan0
+# 在 lan0 提供 IPv6 服务器，同时对上游 wan0 开启 NDP 代理
+relaydx --server6 --ndp6 relay -u wan0 -d lan0
 ```
 
 ### 退出状态
@@ -251,18 +292,19 @@ relaydx --server6 --ndp6 -M wan0 -I wan0 -I lan0
 | 状态码 | 含义 |
 |--------|------|
 | `0` | 正常退出（`SIGINT` / `SIGTERM`），或 `--help` |
-| `1` | 选项无效，或在 `--no-interface-watch` 下事件循环停止 |
+| `1` | 参数无效，或在 `--no-watch` 下事件循环停止 |
 | `2` | 非 root，或 uloop / 核心 / 链路监视初始化失败 |
-| `4` | 接口看起来已就绪，但中继模块启动失败 |
+| `4` | 接口已就绪，但中继模块启动失败 |
 
-### 地址族与接口
+### 模式与拓扑
 
 #### `-4`, `--ipv4`
 
-启用 IPv4 ARP 代理与主机跟踪。`--broadcast4`、`--dhcp4`、`--gateway4`、
-`--route4`、`--local4` 会隐含打开本选项。
+启用 IPv4 ARP 代理与主机路由管理。`--dhcp4`、`--bcast4`、`--arp-subnet4`、
+`--gateway4`、`--route4`、`--local4` 会自动隐含启用 `-4`。
 
-IPv4 把列出的每个接口都当作对等端，`-M` 不影响 IPv4 拓扑。
+IPv4 会在所有配置的 `-u` 与 `-d` 接口之间对等中继 ARP（以及按需启用的 DHCPv4
+和广播）。
 
 #### `-6`, `--ipv6`
 
@@ -270,257 +312,207 @@ IPv4 把列出的每个接口都当作对等端，`-M` 不影响 IPv4 拓扑。
 
 | 功能 | 设置 |
 |------|------|
-| 路由通告 (RA) | 中继 |
-| DHCPv6 | 中继 |
-| NDP 代理 | 开 |
-| 初始路由请求 (RS) | 开 |
-| NDP 路由学习 | 开 |
+| 路由通告（RA） | `relay`（启动时自动在 `-u` 发送初始 RS） |
+| DHCPv6 | `relay` |
+| NDP 代理 | `relay`（默认学习 `/128` 邻居路由） |
 
-后续选项可以覆盖其中单项。
+要求同时提供 `-u` 与至少一个 `-d`。
 
 #### `--server6`
 
-启用 IPv6 **服务器**预设：
+在 `-d` 下游接口上启用 IPv6 **服务器**预设：
 
 | 功能 | 设置 |
 |------|------|
-| 路由通告 (RA) | 服务器 |
-| DHCPv6 | 服务器（IA_NA + 前缀委托） |
-| NDP 代理 | 关 |
-| 初始路由请求 (RS) | 关 |
-| NDP 路由学习 | 关 |
+| 路由通告（RA） | `server` |
+| DHCPv6 | `server`（无状态信息 + IA_NA + IA_PD 前缀委托） |
+| NDP 代理 | `off` |
 
-若省略 `-M`，IPv6 上游默认是 `.`（没有真实上游接口）。
+要求至少一个 `-d`；`-u` 可省略（若为了 IPv4 中继同时提供了 `-u`，IPv6 服务器流量也严格限制在 `-d` 接口上，绝不会向 `-u` 发送 RA 或响应 DHCPv6）。
 
-服务器模式是轻量 RA/DHCPv6 服务。它通告下游接口上**已经配置好**的前缀。这些接口上的地址配置仍由 NetworkManager、systemd-networkd 或静态配置负责。
+服务器模式通告 `-d` 接口上已配置好的前缀；接口自身的地址配置仍由
+NetworkManager、systemd-networkd 或发行版网络脚本负责。
 
-#### `-i`, `--interface IFACE`
+#### `-u`, `--upstream IFACE`
 
-添加一个**不带** IPv4 主机路由管理的中继接口。
+指定上游（WAN / Wi-Fi 热点）接口。
 
-该接口仍参与 ARP 代理、DHCP/广播转发和 IPv6 服务。在其上学到的 IPv4 主机在 `--timeout4` 后直接过期，不会做 ARP 探测，也不会为它们安装 connected 主机路由。
+- 作为 IPv6 RA 中继、DHCPv6 中继与 NDP 代理的上游口。
+- 参与 IPv4 中继，默认开启 IPv4 主机路由管理。
+- 启用 `--arp-subnet4` 时，作为权威 IPv4 子网参考口。
+- 纯下游 IPv6 服务器模式（`--server6 -d lan0`）或纯对等 IPv4 模式（`-4 -d lan0 -d lan1`）无需传 `-u`。
 
-名称前加 `~` 可将其标为 NDP 外部接口。
+#### `-d`, `--downstream IFACE`
 
-#### `-I`, `--managed-interface IFACE`
+添加下游（LAN / 虚拟机 / 网桥）接口。可重复指定多个。
 
-添加一个**带** IPv4 ARP 缓存和主机路由管理的中继接口。
-
-对托管接口上学到的每个 IPv4 主机，`relaydx` 会在其他接口的策略路由表中安装主机路由，并在过期前发送 ARP 探测。双接口中继里，WAN 和 LAN 通常都用 `-I`。这里同样接受 `~` 前缀。
-
-#### `-M`, `--master6 IFACE`
-
-指定 IPv6 上游（master）接口。
-
-| 取值 | 含义 |
-|------|------|
-| 真实接口 | RA/DHCPv6 中继和 NDP 的上游。若尚未出现在接口列表中，会自动加入。 |
-| `.` | 没有真实上游。IPv6 纯服务器模式需要这个值。 |
-
-省略 `-M` 时的默认值：
-
-- IPv6 服务器模式（`--server6`、`--ra6 server` 或 `--dhcp6 server`）：`.`
-- 其他情况：`-i` / `-I` 给出的第一个接口
-
-master 不会进入 IPv6 下游（slave）列表。IPv6 至少需要一个下游接口。NDP 代理要求**真实** master；`-M . --ndp6` 会在启动时被拒绝。
-
-#### NDP 外部接口
-
-在 `-i` / `-I` 的接口名前加 `~`，将其标为 NDP 外部接口：
-
-```sh
-relaydx -6 -M wan0 -i wan0 -i '~lan0'
-```
-
-在外部接口上，`relaydx` **不会**为其他主机代理邻居请求 (NS)，只处理重复地址检测 (DAD) 以及发往本机的流量。建议配合额外的防火墙规则。
-
-`~` 会在使用内核接口名之前被去掉。
-
-#### 约束
-
-- IPv4（`-4` 或任一 IPv4 选项）：至少两个接口。
-- IPv6：去掉 master 后至少还要有一个下游接口。
-- NDP（`-6`、`--ndp6`、`--learn-routes6`、`--static-ndp6`）：master 不能是 `.`。
-- 等待链路就绪时会跳过占位 master `.`。
+- 作为 IPv6 RA、DHCPv6 与 NDP 的下游口。
+- 参与 IPv4 中继，默认开启 IPv4 主机路由管理。
+- 不能与 `-u` 指定为同一网卡。
 
 ### IPv4 选项
 
-其中多项会隐含 `-4`。
-
-#### `--broadcast4`
-
-在列出的接口之间转发 IPv4 广播。隐含 `-4`。
-
-启用后会挂载内核 BPF 过滤器（`SO_ATTACH_FILTER`）仅捕获二层广播/组播帧（避免单播流量拷贝至用户态），并为虚拟网卡或网桥（`veth`、`virtio-net`、`br-lan`）补齐 `CHECKSUM_PARTIAL` UDP 校验和重算。不加此选项时，只中继 ARP（以及可选的 DHCP）。
-
 #### `--dhcp4`
 
-在列出的接口之间转发 DHCPv4（UDP 67）。隐含 `-4`。
+在配置的接口之间转发 DHCPv4（UDP 67）。隐含 `-4`。
 
-中继的 DHCP 应答会置上广播标志，这样客户端不必具备经过中继的单播二层路径也能接收。
+中继的 DHCP 应答会自动置上广播标志，确保客户端在尚无单播二层路径时也能正常接收。
 
-#### `--no-dhcp4-parse`
+#### `--bcast4`
 
-不要从 DHCPv4 选项学习路由。
+在配置的接口之间转发 IPv4 二层广播包。隐含 `-4`。
 
-默认会检查 DHCP 应答中的 option 3（路由器）。若路由器地址就是 DHCP 服务器主机本身，则经该主机添加默认路由；否则排队一条 pending 默认路由，等该网关被学习到后再安装。option 121（无类静态路由）会被识别，但目前不会安装。
+启用后会挂载内核 BPF 过滤器（`SO_ATTACH_FILTER`）仅捕获二层广播/组播帧（避免单播流量拷贝至用户态），并为虚拟网卡或网桥（`veth`、`virtio-net`、`br-lan`）补齐 `CHECKSUM_PARTIAL` UDP 校验和重算。
+
+#### `--arp-subnet4`
+
+将 IPv4 ARP 主机学习与 ARP 转发限制在 `-u`（`--upstream`）当前已配置的 IPv4 子网内。隐含 `-4`，要求已指定 `-u`。
+
+当 `-u` 切换上游网络（如切换至不同网段的 Wi-Fi 热点）时，下游主机可能仍持有旧 DHCPv4 租约并持续发送旧网段源 IP 的 ARP。启用 `--arp-subnet4` 后，`relaydx` 会忽略不属于 `-u` 当前 IPv4 CIDR 的主机学习（含实时 ARP 与重载时的内核 `RTM_GETNEIGH` 邻居缓存导入）及 ARP 请求/应答转发，并在 `-u` 尚未拿到新 IPv4 地址的空窗期内阻止旧地址污染策略路由表。`--local4` 的 ARP 应答与 DHCPv4 广播转发不受影响，以便下游续租旧地址时仍能收到新热点的 `DHCPNAK`。
+
+#### `--arp-timeout4 SEC`
+
+IPv4 主机条目过期时间（秒）。默认 `30`，最小 `1`。
+
+托管接口上的主机到期前会先发送 ARP 探测；被 `--no-host-route4` 标记的接口到期直接移除。
+
+#### `--arp-tries4 COUNT`
+
+移除托管 IPv4 主机前发送的 ARP 探测次数。默认 `5`，最小 `1`（每秒一次）。
 
 #### `--gateway4 IP`
 
-为客户端排队默认路由 `0.0.0.0/0`，下一跳为 `IP`。隐含 `-4`。可重复。
+排队一条静态 IPv4 默认路由 `0.0.0.0/0`（下一跳 `IP`）。隐含 `-4`，可重复。等 `IP` 通过 ARP/DHCP 被学习到后自动安装。
 
-等该网关主机通过 ARP/DHCP 被学习到后才会安装。
+#### `--route4 GW:NET/LEN`
 
-#### `--route4 GW:NET/MASK`
-
-排队一条静态 IPv4 路由。隐含 `-4`。可重复。
+排队一条经 `GW` 到 `NET/LEN` 的静态 IPv4 路由。隐含 `-4`，可重复。
 
 ```text
 --route4 192.0.2.1:10.0.0.0/8
 ```
 
-`GW` 和 `NET` 是点分十进制地址，`MASK` 是 `0..32` 的前缀长度。等 `GW` 被学习为主机后安装。
-
-#### `--timeout4 SECONDS`
-
-IPv4 主机条目过期时间，单位秒。默认 `30`，最小 `1`。
-
-在**非托管**（`-i`）接口上，定时器到期即删除主机。在**托管**（`-I`）接口上会先发送 ARP 探测。
-
-#### `--arp-tries4 COUNT`
-
-删除托管主机前，从每个中继接口发送的 ARP 探测次数。默认 `5`，最小 `1`。每秒一次。
-
-#### `--table4 NUMBER`
-
-IPv4 策略路由表号的起始值。默认 `16800`，最小 `1`。
-
-每个 IPv4 接口占用一个连续表号，并添加一条匹配该接口入方向的 `ip rule`。某个已学习主机的主机路由安装在**其他**接口的表中，从而从一侧进入的流量能被路由到该主机所在接口。
-
-若同时使用 `--local4`，本机表占用第一个表号，接口从表 `NUMBER + 1` 开始。
+`GW` 和 `NET` 为点分十进制 IPv4 地址，`LEN` 为 `0..32` 的前缀长度。等 `GW` 被学习为主机后安装。
 
 #### `--local4 IP`
 
-允许中继主机自身访问被中继的 IPv4 网络，并以 `IP` 作为源地址。隐含 `-4`。
+允许宿主机自身以专用源地址 `IP` 访问被中继的 IPv4 网络。隐含 `-4`。
 
-`relaydx` 会在中继接口上对 `IP` 应答 ARP（含 RFC 5227 ARP Probe 冲突防御），在 `RT_TABLE_LOCAL` 中自动注册 `IP/32` 本地路由以确保回包上送本机，并额外分配一张策略表在其中安装 `prefsrc = IP` 的主机路由。`IP` 应是专门用于此目的的地址，不必配置在某个接口上。
+`relaydx` 会在中继接口上对 `IP` 应答 ARP（含 RFC 5227 ARP Probe 冲突防御），在 `RT_TABLE_LOCAL` 中自动注册 `IP/32` 本地路由确保回包上送本机，并额外分配一张策略表写入 `prefsrc = IP` 的主机路由。`IP` 应是专用地址，无需配置在网卡上。
 
-### IPv6 选项
+#### `--table4 NUM`
 
-预设（`-6`、`--server6`）可以用这些选项细化或替换。`--ra6` 与 `--dhcp6` 接受 `relay`、`server` 或 `off`。
+起始 IPv4 策略路由表号。默认 `16800`，最小 `1`。
+
+每个 IPv4 接口分配一个连续表号与一条匹配该口入方向的 `ip rule`，已学习的主机路由写入其他接口的表中。使用 `--local4` 时，本机表占用 `NUM`，接口表从 `NUM + 1` 开始。
+
+#### `--no-dhcp4-router`
+
+不从 DHCPv4 应答的 Option 3（Router）自动学习默认网关路由。
+
+#### `--no-host-route4 IFACE`
+
+关闭 `IFACE` 上的 IPv4 主机路由管理与到期 ARP 探测（该接口仍参与 ARP 代理、DHCPv4/广播转发及 IPv6）。可重复。
+
+### IPv6 核心选项
 
 #### `--ra6 relay|server|off`
 
-路由通告模式。
+路由通告（RA）模式。
 
-- `relay` — 在 master 与下游之间代理 RS/RA。
-- `server` — 根据下游接口上已有前缀、MTU 和默认路由，在下游生成 RA。
+- `relay` — 在 `-u` 与 `-d` 之间代理 RS/RA，启动时自动在 `-u` 发送初始 RS。已透传的全局/ULA 前缀、路由信息（RIO）与 RDNSS 按上游路由器分别缓存，并跨软重载保留。当某个路由器不再通告它自己先前通告的条目（若 `-u` 仍持有该前缀内的首选地址则保留，因为路由器可能把前缀拆到多个 RA 中），或在链路重置（如切换 Wi-Fi 热点）后该路由器在初始 RS 发出 8 秒内没有再次通告时，relaydx 会向下游补发废弃 RA（PIO `preferred_lifetime = 0`、`valid_lifetime = 0`，RIO/RDNSS `lifetime = 0`；若完全没有 IPv6 路由器应答，路由器寿命也置 `0`）。同一上游链路上一个路由器的 RA 绝不会废弃另一个路由器通告的条目。使用 `--dns6` 改写 DNS 时不跟踪 RDNSS。
+- `server` — 根据 `-d` 接口已配置的 `/64`（或更短）前缀、MTU 和默认路由，在 `-d` 接口生成 RA。
 - `off` — 关闭 RA。
-
-服务器 RA 会为下游接口上每个合适的 `/64`（或更短）地址附带 Prefix Information。首选/有效寿命上限为 3600 秒 / 7200 秒。仅当存在默认路由**并且**存在非 ULA 前缀时，才通告默认路由器寿命（除非设置了 `--always-default6`）。
-
-同时开启 DHCPv6 服务器时，RA 会置上 Other-Config 标志。
 
 #### `--dhcp6 relay|server|off`
 
 DHCPv6 模式。
 
-- `relay` — 在下游客户端与 master 接口上的 `ff02::1:2` 之间做 DHCPv6 中继。`link-address` 优先选用下游全局/ULA 地址，回退至 master 全局/ULA 地址；当上下游均仅有 link-local 地址时按 RFC 8415 §19.1.1 置为 `::` 并携带 `Interface-Id`。
-- `server` — 迷你服务器：无状态信息、有状态 IA_NA，以及 IA_PD。
+- `relay` — 在 `-d` 客户端与 `-u` 上的 `ff02::1:2` 之间做 DHCPv6 中继。`link-address` 优先取下游全局/ULA 地址，回退至 `-u` 全局/ULA 地址；若均仅有 link-local 地址则按 RFC 8415 §19.1.1 置为 `::` 并携带 `Interface-Id`。
+- `server` — 在 `-d` 提供轻量 DHCPv6 服务：无状态信息、有状态 IA_NA（基于接口 `/64` 前缀）与 IA_PD（从短于 `/64` 的前缀划分委托子前缀）。
 - `off` — 关闭 DHCPv6。
 
-服务器模式下，下游接口上已有的前缀作为 IA_NA 提供。长于 `/64` 的前缀可用于委托：除第一个 `/64` 外的部分可通过 IA_PD 提供给下游路由器。
+#### `--ndp6 relay|off`
 
-#### `--ndp6`
+在 `-u` 与 `-d` 之间启用或关闭邻居发现（NDP）代理。启用时要求指定 `-u`。
 
-在 master 与下游之间启用邻居发现代理。`-6`、`--learn-routes6`、`--static-ndp6` 会隐含打开。
+#### `--dns6 ADDR|local`
 
-要求真实的 IPv6 master。
-
-#### `--rs6`
-
-在 master 上发送一次初始路由请求，以便尽快拿到 RA。同时启用 RA 中继。`-6` 会隐含打开。
-
-#### `--learn-routes6`
-
-从 NDP 学习到邻居的 IPv6 路由，并写入本机路由表。同时启用 NDP 代理。`-6` 会隐含打开。
-
-#### `--rewrite-dns6[=ADDR]`
-
-始终改写 RA（RDNSS）和 DHCPv6 中通告的 DNS 服务器。
+改写 RA（RDNSS）与 DHCPv6 应答中通告的 IPv6 DNS 服务器地址。
 
 ```sh
---rewrite-dns6                 # 使用出接口上的本地地址
---rewrite-dns6=2001:db8::53    # 使用指定地址（注意 '='）
+--dns6 local           # 使用出接口上的本机地址
+--dns6 2001:db8::53    # 使用指定的 IPv6 DNS 地址
 ```
 
-无参数形式通常配合本机 DNS 代理使用，会依次尝试出接口全局/ULA 地址、master
-全局/ULA 地址或出接口 link-local 地址。带认证的 DHCPv6 应答不会改写 DNS，会保持原样转发。
+`local` 会依次尝试出接口全局/ULA 地址、`-u` 全局/ULA 地址或出接口 link-local 地址。带认证（`AUTH` 选项）的 DHCPv6 应答保持原样转发，不改写 DNS。
 
-#### `--always-default6`
+### IPv6 RA 服务器选项
 
-即使接口上只有 ULA 前缀（`fc00::/7`），服务器 RA 也通告默认路由。
+#### `--ra-mode6 slaac|both|dhcp`
 
-不加此选项时，若没有公网前缀，即使本机有默认路由也不会通告，并记录一条警告。
+服务器 RA 的地址配置标志模式。默认 `slaac`。
 
-#### `--deprecate-ula6`
+| 取值 | 无状态自动配置 SLAAC（`A` 标志） | 有状态 DHCPv6（`M` 标志） |
+|------|----------------------------------|---------------------------|
+| `slaac` | 是 | 否 |
+| `both` | 是 | 是 |
+| `dhcp` | 否 | 是 |
 
-当存在公网前缀时，RA 里 ULA 前缀的首选寿命设为 0，DHCPv6 IA_NA 中跳过 ULA。
+当 `--dhcp6 server` 同时开启时，还会自动置上 Other-Config（`O`）标志。
 
-#### `--ra-managed6 0|1|2`
+#### `--ra-pref6 low|medium|high`
 
-服务器 RA 的 SLAAC / Managed-Config 模式。默认 `0`。
+服务器 RA 的默认路由器与路由信息优先级。默认 `medium`。
 
-| 取值 | SLAAC（A 标志） | Managed-Config（M 标志） |
-|------|-----------------|--------------------------|
-| `0` | 是 | 否 |
-| `1` | 是 | 是 |
-| `2` | 否 | 是 |
+#### `--ra-offlink6`
 
-#### `--ra-not-onlink6`
+清除服务器 RA Prefix Information 的 On-Link（`L`）标志，使主机把同前缀流量统一发往路由器。
 
-清除 Prefix Information 的 on-link（L）标志。主机不再把该前缀视为链路本地，离链路流量会发给路由器。
+#### `--ra-ula-default6`
 
-#### `--ra-preference6 LEVEL`
+即使 `-d` 接口上只有 ULA 前缀（`fc00::/7`），服务器 RA 也照常通告默认路由。
 
-默认路由器与路由信息优先级：`low`、`medium`（默认）或 `high`。
+#### `--ra-deprecate-ula6`
 
-#### `--state6 FILE[,CMD]`
+当存在公网全局前缀时，在服务器 RA 中将 ULA 前缀的首选寿命设为 `0`，并在 DHCPv6 IA_NA 中跳过 ULA。
 
-DHCPv6 服务器：租约状态文件，以及可选的更新回调。
+### IPv6 DHCPv6 与 NDP 选项
+
+#### `--lease-file6 FILE`
+
+指定 DHCPv6 服务器租约状态输出文件（包含带主机名 IA_NA 的 `IPv6<TAB>hostname` 行及 `# iface DUID iaid hostname expiry assigned len ...` 元数据注释行）。
+
+#### `--lease-hook6 PATH`
+
+指定 DHCPv6 服务器租约变更时执行的回调程序（必须为绝对路径，通过无参 `execv` 调用）。
+
+#### `--static-lease6 DUID:HEX`
+
+静态 DHCPv6 IA_NA 主机后缀分配。可重复。
+
+- `DUID`：偶数长度十六进制客户端 DUID（最多 260 个十六进制字符）。
+- `HEX`：32 位十六进制主机标识（分配地址低 32 位为 `prefix + HEX`）。
 
 ```sh
---state6 /var/lib/relaydx/leases
---state6 /var/lib/relaydx/leases,/usr/local/sbin/relaydx-lease-hook
+--static-lease6 000100012b3c4d5e001122334455:00000001
 ```
 
-逗号两侧不要加空格。`CMD` 通过 `execv` 执行，必须是绝对路径，且不接收参数。
+#### `--ndp-prefix6 PREFIX/LEN:IFACE`
 
-文件内容包括：
-
-- 带主机名的 IA_NA：`IPv6<TAB>hostname` 这种 hosts 风格行
-- 注释行 `# iface DUID iaid hostname lifetime assigned length addrs...`
-
-#### `--lease6 DUID:VALUE`
-
-静态 DHCPv6 IA_NA 分配。可重复。
-
-- `DUID` 是客户端 DUID 的偶数长度十六进制字符串（最多 260 个十六进制数字，即 130 字节）。
-- `VALUE` 是 32 位十六进制主机标识，会成为分配地址的低 32 位（`prefix + VALUE`）。
+静态 NDP「前缀 → 接口」绑定。可重复，同时隐含启用 `--ndp6 relay`。
 
 ```sh
---lease6 000100012b3c4d5e001122334455:00000001
+--ndp-prefix6 2001:db8:1::/64:lan0
 ```
 
-#### `--static-ndp6 PREFIX/LEN:IFACE`
+#### `--ndp-external6 IFACE`
 
-静态 NDP「前缀 → 接口」绑定。可重复。同时启用 NDP 代理。
+将下游 `-d IFACE` 标记为 NDP 外部接口：仅处理重复地址检测（DAD）与发往本机的流量，不为其他主机代理邻居请求（NS）。可重复。
 
-```sh
---static-ndp6 2001:db8:1::/64:lan0
-```
+#### `--no-ndp-route6`
 
-针对该前缀内地址的邻居请求会被视为位于 `IFACE`，无需等待学习邻居。
+开启 NDP 代理时，不向本机内核路由表写入学习到的 `/128` 邻居路由。
 
 ### 进程选项
 
@@ -534,83 +526,75 @@ DHCPv6 服务器：租约状态文件，以及可选的更新回调。
 | `-v` | 至 `LOG_INFO` | 级别 1 |
 | `-vv` 及以上 | 全部级别 | 对应调试级别 |
 
-日志写入 syslog，标识 `relaydx`，设施 `LOG_DAEMON`。前台运行时同时打印到 stderr（`LOG_PERROR`）。
+日志写入 syslog（标识 `relaydx`，设施 `LOG_DAEMON`），前台运行时同时输出到 stderr。
 
-#### `-d`, `--daemon`
+#### `--daemon`
 
-调用 `daemon(0, 0)` 转入后台，并写入 PID 文件。随仓库提供的 systemd 单元是 `Type=notify`，**不要**再加 `-d`。
+调用 `daemon(0, 0)` 转入后台并写 PID 文件。随仓库提供的 systemd 单元为 `Type=notify`，**切勿**添加 `--daemon`。
 
 #### `-p`, `--pidfile FILE`
 
-PID 文件路径。默认 `/var/run/relaydx.pid`。仅在使用 `-d` 时写入，退出时删除。
+配合 `--daemon` 使用的 PID 文件路径。默认 `/var/run/relaydx.pid`。
 
-#### `--no-interface-watch`
+#### `--no-watch`
 
-一次性模式。不等待接口出现或就绪，也不在链路或 IPv4 地址变化时重载。若事件循环因 `SIGINT`/`SIGTERM` 以外的原因停止，进程以 `1` 退出。
+单次运行模式：不等待接口出现或完成 DAD，也不在链路或地址变化时热重载。
 
-#### `--no-forwarding-setup`
+#### `--no-sysctl`
 
-不修改内核转发 sysctl。当转发开关由其他组件管理时使用。
+不自动修改 `/proc/sys/net` 下的转发与 `accept_ra` 参数。
 
-默认会按已启用的地址族写入：
+默认按已启用的功能自动写入：
 
 | 条件 | Sysctl | 值 |
 |------|--------|----|
 | 启用 IPv4 | `/proc/sys/net/ipv4/ip_forward` | `1` |
-| IPv6 中继（RA 中继、DHCPv6 中继或 NDP）且 master 为真实接口 | `/proc/sys/net/ipv6/conf/<master>/accept_ra` | `2` |
-| 任一 IPv6 功能 | `/proc/sys/net/ipv6/conf/all/forwarding` | `1` |
-
-`accept_ra=2` 在打开全局 IPv6 转发**之前**设置，这样上游接口仍然接受路由通告。
-
-relaydx 不会自行分配接口主地址（NDP 代理模式下会将 master 接口的全局 IPv6 地址同步到下游接口）。IPv4 中继与 DHCPv6 中继均可在无地址接口上运行，而 NDP 探测与 IPv6 服务器模式所需的前缀地址仍由系统网络管理器负责配置。
+| 启用 IPv6 中继/NDP 且有 `-u` | `/proc/sys/net/ipv6/conf/<upstream>/accept_ra` | `2` |
+| 启用任一 IPv6 功能 | `/proc/sys/net/ipv6/conf/all/forwarding` | `1` |
 
 #### `-h`, `--help`
 
-向 stdout 打印帮助并以 `0` 退出。非法用法把同一段文字打到 stderr，并以 `1` 退出。
+向 stdout 打印帮助并以 `0` 退出。
 
 ## 转发所需的内核与防火墙配置
 
-成功进行三层转发需要以下 Linux 设置。除非使用 `--no-forwarding-setup`，
-relaydx 会自动设置 forwarding 和上游 RA 相关值。
+成功进行三层转发需要以下 Linux 设置。除非传入 `--no-sysctl`，`relaydx` 会自动设置
+forwarding 和上游 `accept_ra`。
 
 | 地址族 | 必要设置 | 用途 |
 |--------|----------|------|
 | IPv4 | `net.ipv4.ip_forward=1` | 在中继接口间转发 IPv4 |
-| IPv4 非对称路径 | `net.ipv4.conf.<iface>.rp_filter=0` | 避免策略路由从其他接口返回时被严格反向路径检查丢弃 |
+| IPv4 非对称路径 | `net.ipv4.conf.all.rp_filter=0` 与 `net.ipv4.conf.<iface>.rp_filter=0` | 避免跨策略路由表返回流量被严格反向路径过滤丢弃 |
 | IPv6 | `net.ipv6.conf.all.forwarding=1` | 转发 IPv6 |
-| IPv6 RA 上游 | `net.ipv6.conf.<master>.accept_ra=2` | forwarding 开启后仍从 RA 学习路由 |
+| IPv6 RA 上游 | `net.ipv6.conf.<upstream>.accept_ra=2` | 全局 forwarding 开启后仍从上游 RA 学习路由 |
 | 所有 IPv6 接口 | `net.ipv6.conf.<iface>.disable_ipv6=0` | 保持 IPv6 和 link-local 地址可用 |
 
-防火墙必须允许所选接口之间的 FORWARD 流量。IPv6 还必须允许必要的 ICMPv6，
-包括 Router Solicitation、Router Advertisement、Neighbor Solicitation、
-Neighbor Advertisement、Packet Too Big 和 Time Exceeded。DHCP 中继还需要
-允许 IPv4 UDP 67/68 和 IPv6 UDP 546/547。无需设置内核 `proxy_arp` 或
-`proxy_ndp`，因为 relaydx 在用户态实现了这两个代理。
+防火墙需放行所选接口间的 FORWARD 流量、必要的 ICMPv6（RS、RA、NS、NA、Packet Too Big、Time Exceeded），以及启用 DHCP 中继时的 IPv4 UDP 67/68 和 IPv6 UDP 546/547。无需开启内核 `proxy_arp` 或 `proxy_ndp`。
 
-如果不让 relaydx 设置这些值，最小手动示例为：
+使用 `--no-sysctl` 时的最小手动配置示例：
 
 ```sh
 sysctl -w net.ipv4.ip_forward=1
+sysctl -w net.ipv4.conf.all.rp_filter=0
 sysctl -w net.ipv4.conf.wan0.rp_filter=0
 sysctl -w net.ipv4.conf.lan0.rp_filter=0
 sysctl -w net.ipv6.conf.all.forwarding=1
 sysctl -w net.ipv6.conf.wan0.accept_ra=2
 ```
 
-IPv6 转发不能关闭 IPv6。中继接口需要保留 `fe80::/64` link-local 地址，以及
-全局 IPv6 地址。
-
 ## 接口监视
 
-接口监视默认开启。`relaydx` 可以在配置的接口尚不存在或没有载波时启动。它会等到每个真实接口同时处于管理 up 且 running（`IFF_UP | IFF_RUNNING`），再启动中继模块。任一侧 down 或消失时，守护进程会清除已学习的路由和中继状态并等待；全部接口恢复后再重新初始化模块。IPv4 地址变化（`RTM_NEWADDR` / `RTM_DELADDR`）也会触发进程内重载。
+接口监视默认开启。`relaydx` 可以在配置的接口尚不存在或没有载波时启动。它会等到每个接口同时处于管理 up 且 running（`IFF_UP | IFF_RUNNING`），且参与 IPv6 的接口已完成 `fe80::/64` Link-Local 重复地址检测（DAD，非 `IFA_F_TENTATIVE`）后再启动中继模块，避免开机瞬间触发 `Address not available`。任一侧 down 或消失时，守护进程会清除已学习的路由（以及 NDP 代理镜像到下游接口的全局 IPv6 地址）并等待；全部接口恢复后再重新初始化模块。同时监听 `RTMGRP_IPV4_IFADDR` 与 `RTMGRP_IPV6_IFADDR`，比对有效地址集指纹（忽略周期性 RA/DHCP 寿命刷新与 NDP 下游镜像地址），并通过 400 ms 防抖定时器将切热点瞬间的连续地址变更合并为单次干净重载。`-u` 上隐私（临时）地址的轮换不会触发重载。
 
-若需要一次性行为，使用 `--no-interface-watch`。若 IPv4/IPv6 转发 sysctl 由其他组件管理，使用 `--no-forwarding-setup`。接口地址仍由 NetworkManager、systemd-networkd 或发行版网络配置负责。
+重载会重启所有模块：当 `--server6` 与用于 IPv4 中继的 `-u` 同时使用时，`-u` 掉载波也会使 `-d` 上的 IPv6 服务器短暂停止。
+
+单次运行请传 `--no-watch`；若 `/proc/sys/net` 由外部管理请传 `--no-sysctl`。
 
 | 信号 | 动作 |
 |------|------|
 | `SIGINT`、`SIGTERM` | 停止事件循环并以 `0` 退出 |
-| `SIGHUP` | 丢弃中继状态并重载，效果与接口变化相同 |
-| `SIGCHLD` | 回收子进程（DHCPv6 租约钩子） |
+| `SIGHUP` | 丢弃中继状态并立即重载 |
+| `SIGCHLD` | 回收子进程（`--lease-hook6`） |
 
 ## systemd
 
@@ -618,7 +602,7 @@ IPv6 转发不能关闭 IPv6。中继接口需要保留 `fe80::/64` link-local �
 按 **发布包** 一节安装后，先编辑 `/etc/default/relaydx` 中的
 `RELAYDX_OPTIONS`，再启动服务。
 
-若从源码目录安装，则先构建并安装程序，再安装两个集成文件：
+若从源码目录安装：
 
 ```sh
 sudo cmake --install cmake-build-linux --prefix /usr
@@ -630,10 +614,7 @@ sudo systemctl enable --now relaydx
 sudo systemctl status relaydx
 ```
 
-不要加 `-d`；该单元是 `Type=notify`，由 systemd 监控前台进程。不需要
-`BindsTo=`、轮询接口的 `ExecStartPre`、NetworkManager dispatcher 或
-`post-up` 重启钩子。服务使用 systemd watchdog，`Restart=on-failure` 只用于
-真正的进程失败。
+不要加 `--daemon`；该单元为 `Type=notify`，由 systemd 配合 watchdog 监控前台进程。
 
 ## 许可
 

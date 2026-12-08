@@ -196,7 +196,7 @@ static void handle_client_request(void *addr, void *data, size_t len,
 		struct relayd_interface *iface)
 {
 	struct dhcpv6_client_header *hdr = data;
-	if (len < sizeof(*hdr))
+	if (!iface || iface == &config->master || len < sizeof(*hdr))
 		return;
 
 	syslog(LOG_NOTICE, "Got DHCPv6 request");

@@ -10,6 +10,8 @@ EnvironmentFile=-/etc/default/relaydx
 ExecStart=/usr/sbin/relaydx $RELAYDX_OPTIONS
 Restart=on-failure
 RestartSec=3
+# Exit status 1 means invalid command-line options: restarting cannot help.
+RestartPreventExitStatus=1
 
 [Install]
 WantedBy=multi-user.target

@@ -75,6 +75,35 @@ static int inet_sock;
 static int forward_bcast;
 static int forward_dhcp;
 static int parse_dhcp;
+static bool arp_subnet4_enabled;
+static struct relayd_ipv4_subnet arp_subnets[RELAYD_MAX_IPV4_SUBNETS];
+static size_t arp_subnet_count;
+
+static bool ipv4_in_arp_subnet(const uint8_t ip[4])
+{
+	uint32_t ip_be, addr;
+
+	if (!arp_subnet4_enabled)
+		return true;
+	if (arp_subnet_count == 0)
+		return false;
+
+	memcpy(&ip_be, ip, 4);
+	addr = ntohl(ip_be);
+	for (size_t i = 0; i < arp_subnet_count; ++i) {
+		const struct relayd_ipv4_subnet *s = &arp_subnets[i];
+
+		if ((addr & s->mask) != s->net)
+			continue;
+		if (s->prefixlen > 0 && s->prefixlen <= 30) {
+			uint32_t host_part = addr & ~s->mask;
+			if (host_part == 0 || host_part == ~s->mask)
+				continue;
+		}
+		return true;
+	}
+	return false;
+}
 
 uint8_t local_addr[4];
 int local_route_table;
@@ -379,7 +408,8 @@ struct relayd_host *relayd_refresh_host(struct relayd_interface *rif, const uint
 {
 	struct relayd_host *host;
 
-	if (!ipv4_is_valid_host(ipaddr) || !mac_is_valid_unicast(lladdr))
+	if (!ipv4_is_valid_host(ipaddr) || !mac_is_valid_unicast(lladdr) ||
+			!ipv4_in_arp_subnet(ipaddr))
 		return NULL;
 
 	host = find_host_by_ipaddr(rif, ipaddr);
@@ -460,7 +490,9 @@ static void recv_arp_request(struct relayd_interface *rif, struct arp_packet *pk
 		return;
 	}
 
-	if (!ipv4_is_valid_host(pkt->arp.arp_spa))
+	if (!ipv4_is_valid_host(pkt->arp.arp_spa) ||
+			!ipv4_in_arp_subnet(pkt->arp.arp_spa) ||
+			!ipv4_in_arp_subnet(pkt->arp.arp_tpa))
 		return;
 
 	host = find_host_by_ipaddr(NULL, pkt->arp.arp_tpa);
@@ -494,7 +526,9 @@ static void recv_arp_reply(struct relayd_interface *rif, struct arp_packet *pkt)
 		relayd_refresh_host(rif, pkt->arp.arp_sha, pkt->arp.arp_spa);
 
 	if (!ipv4_is_valid_host(pkt->arp.arp_spa) ||
-			!ipv4_is_valid_host(pkt->arp.arp_tpa))
+			!ipv4_is_valid_host(pkt->arp.arp_tpa) ||
+			!ipv4_in_arp_subnet(pkt->arp.arp_spa) ||
+			!ipv4_in_arp_subnet(pkt->arp.arp_tpa))
 		return;
 
 	host = find_host_by_ipaddr(NULL, pkt->arp.arp_tpa);
@@ -792,6 +826,20 @@ int relayd_ipv4_init(const struct relayd_config *relayd_config)
 		memcpy(local_addr, relayd_config->local_addr4, sizeof(local_addr));
 		local_route_table = route_table++;
 	}
+	arp_subnet4_enabled = relayd_config->arp_subnet4_ifname[0] != '\0';
+	arp_subnet_count = 0;
+	if (arp_subnet4_enabled) {
+		struct relayd_interface *ref =
+				relayd_get_interface_by_name(relayd_config->arp_subnet4_ifname);
+		if (ref && ref->ifindex > 0) {
+			ssize_t cnt = relayd_get_ipv4_subnets(ref->ifindex, arp_subnets,
+					ARRAY_SIZE(arp_subnets));
+			if (cnt > 0)
+				arp_subnet_count = (size_t)cnt;
+		}
+		DPRINTF(1, "arp-subnet4 (%s): %zu active IPv4 subnet(s)\n",
+				relayd_config->arp_subnet4_ifname, arp_subnet_count);
+	}
 
 	inet_sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	if (inet_sock < 0) {
@@ -825,4 +873,6 @@ void relayd_ipv4_done(void)
 		close(inet_sock);
 		inet_sock = -1;
 	}
+	arp_subnet4_enabled = false;
+	arp_subnet_count = 0;
 }

@@ -167,7 +167,20 @@ if [ -z "$ROOT" ] && command -v systemctl >/dev/null 2>&1 &&
 fi
 
 DESTDIR="$ROOT" "$TEMP_DIR/$PACKAGE/install.sh"
-if $WAS_ACTIVE; then
+
+# 0.2 renamed the command-line options; a preserved 0.1.x configuration
+# would make the new daemon exit immediately and loop under systemd.
+LEGACY_CONFIG=false
+if [ -f "$DEFAULT_FILE" ] &&
+        grep -E '^[[:space:]]*RELAYDX_OPTIONS=' "$DEFAULT_FILE" |
+        grep -Eq -- '(^|[[:space:]"'\''=])(-M|-i|-I|--master6|--interface|--managed-interface|--broadcast4|--no-dhcp4-parse|--timeout4|--rewrite-dns6|--always-default6|--deprecate-ula6|--ra-managed6|--ra-not-onlink6|--ra-preference6|--state6|--lease6|--static-ndp6|--learn-routes6|--rs6|--no-interface-watch|--no-forwarding-setup)([[:space:]"'\''=]|$)'; then
+    LEGACY_CONFIG=true
+fi
+
+if $WAS_ACTIVE && $LEGACY_CONFIG; then
+    echo "relaydx.service was NOT restarted; the old daemon keeps running." >&2
+    echo "After editing /etc/default/relaydx run: systemctl restart relaydx" >&2
+elif $WAS_ACTIVE; then
     echo "Restarting relaydx.service..."
     systemctl restart relaydx.service
 fi

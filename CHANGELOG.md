@@ -6,6 +6,23 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+### 💥 Breaking Changes
+- 全面精简并统一命令行参数体系：以 `-u, --upstream IFACE` 与 `-d, --downstream IFACE` 替代原有的 `-M`/`-i`/`-I`/`.`/`~IFACE` 组合，废除 `optional_argument` `=` 陷阱与逗号/魔术数字参数（重命名 `--bcast4`、`--arp-timeout4`、`--no-dhcp4-router`、`--no-host-route4`、`--ndp6 relay|off`、`--dns6 ADDR|local`、`--ra-mode6 slaac|both|dhcp`、`--ra-pref6`、`--ra-offlink6`、`--ra-ula-default6`、`--ra-deprecate-ula6`、`--lease-file6`、`--lease-hook6`、`--static-lease6`、`--ndp-prefix6`、`--ndp-external6`、`--no-ndp-route6`、`--daemon`、`--no-watch`、`--no-sysctl`，并将初始 RS 内置到 `--ra6 relay`）。旧参数会给出替换提示并以状态码 `1` 退出，迁移对照见 README「从 0.1.x 迁移」
+- 所属功能未启用时，相关选项改为直接报错而非静默忽略；`--static-lease6`、`--ndp-prefix6` 格式在启动参数解析阶段即校验；只允许一个 `-u`
+
+### 🚀 Features
+- 新增 `--arp-subnet4` 上游子网过滤开关，自动绑定 `-u` 上游接口当前 IPv4 CIDR（点对点地址同时接受对端地址）过滤实时 ARP 学习、内核 `RTM_GETNEIGH` 邻居缓存导入与 ARP 转发，同时保留 `--local4` 应答与 DHCPv4 广播透传
+- RA 中继模式按上游路由器缓存前缀、路由信息（RIO）与 RDNSS 并跨软重载保留：路由器不再通告自身条目时，或链路重置（切换热点）后路由器 8 秒内未再次通告时（即使内核仍保留旧 SLAAC 地址），自动向下游补发废弃 RA；一个路由器的 RA 不会废弃另一个路由器的条目
+- systemd 单元新增 `RestartPreventExitStatus=1`；`install.sh` / `relaydx-update` 检测到 `/etc/default/relaydx` 含旧参数时给出警告，`relaydx-update` 不再在此情况下重启服务
+
+### 🐛 Bug Fixes
+- 修复启用 IPv6 时接口刚 `IFF_RUNNING` 但 `fe80::` Link-Local 仍处于 `IFA_F_TENTATIVE`（DAD 未完成）或尚无全局地址时启动/探测触发 `Address not available` 与 `Network unreachable` 的问题；超过 30 秒仍无可用 Link-Local 时输出排查提示
+- 接口监视器补充订阅 `RTMGRP_IPV6_IFADDR`，引入有效地址集指纹比对与 400 ms 防抖重载（忽略周期性 RA/DHCP 寿命刷新、NDP 下游镜像地址、纯新增上游 SLAAC 地址及隐私临时地址轮换），netlink 溢出（`ENOBUFS`）时自动全量重同步，并在重载/退出时自动清理 NDP 代理镜像到下游接口的旧全局 IPv6 地址
+- 修复 `--static-lease6`（原 `--lease6`）静态租约在首次运行时重载后被解析破坏、导致进程以状态码 4 退出的问题
+- 修复 `--server6` 与上游接口并存时未在 DHCPv6 服务器入口隔离上游接口的问题
+
 ## [0.1.5] - 2026-11-27
 
 ### 🚀 Features

@@ -31,7 +31,7 @@ ip netns exec nsdown sh -c 'echo 0 > /proc/sys/net/ipv6/conf/down0/accept_dad; e
 ip -6 addr add fd10::1/64 dev rdx0
 ip netns exec nsup ip -6 addr add fe80::100/64 dev up0
 ip netns exec nsup ip -6 addr add fd10::100/64 dev up0
-$BIN -6 -M rdx0 -i rdx0 -i rdx1 --no-forwarding-setup -vv >/tmp/rdx-ipv6-e2e.log 2>&1 & p=$!
+$BIN -6 -u rdx0 -d rdx1 --no-sysctl -vv >/tmp/rdx-ipv6-e2e.log 2>&1 & p=$!
 sleep 3
 kill -0 "$p"
 ip netns exec nsup python3 "$SCRIPT_DIR/ra-router.py" up0 fe80::100 fd10::

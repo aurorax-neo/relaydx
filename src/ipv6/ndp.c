@@ -48,6 +48,72 @@ static struct list_head neighbors = LIST_HEAD_INIT(neighbors);
 static size_t neighbor_count = 0;
 static uint32_t rtnl_seqid = 0;
 
+struct mirrored_slave_addr {
+	struct list_head head;
+	int ifindex;
+	struct in6_addr addr;
+	uint8_t prefixlen;
+};
+static struct list_head mirrored_addrs = LIST_HEAD_INIT(mirrored_addrs);
+
+static void send_mirrored_deladdr(int sock, int ifindex,
+		const struct in6_addr *addr, uint8_t prefixlen)
+{
+	struct {
+		struct nlmsghdr nh;
+		struct ifaddrmsg ifa;
+		struct rtattr rta;
+		struct in6_addr addr;
+	} req = {
+		.nh = {
+			.nlmsg_len = sizeof(req),
+			.nlmsg_type = RTM_DELADDR,
+			.nlmsg_flags = NLM_F_REQUEST,
+			.nlmsg_seq = ++rtnl_seqid,
+		},
+		.ifa = {
+			.ifa_family = AF_INET6,
+			.ifa_prefixlen = prefixlen,
+			.ifa_index = (unsigned int)ifindex,
+		},
+		.rta = {
+			.rta_len = sizeof(struct rtattr) + sizeof(struct in6_addr),
+			.rta_type = IFA_ADDRESS,
+		},
+		.addr = *addr,
+	};
+
+	if (sock >= 0 && ifindex > 0)
+		send(sock, &req, sizeof(req), MSG_DONTWAIT);
+}
+
+static void record_mirrored_addr(int ifindex, const struct in6_addr *addr,
+		uint8_t prefixlen, bool add)
+{
+	struct mirrored_slave_addr *entry, *tmp;
+
+	list_for_each_entry_safe(entry, tmp, &mirrored_addrs, head) {
+		if (entry->ifindex == ifindex && entry->prefixlen == prefixlen &&
+				IN6_ARE_ADDR_EQUAL(&entry->addr, addr)) {
+			if (!add) {
+				list_del(&entry->head);
+				free(entry);
+			}
+			return;
+		}
+	}
+	if (!add)
+		return;
+
+	entry = calloc(1, sizeof(*entry));
+	if (!entry)
+		return;
+	entry->ifindex = ifindex;
+	entry->addr = *addr;
+	entry->prefixlen = prefixlen;
+	list_add_tail(&entry->head, &mirrored_addrs);
+}
+
 static int ping_socket = -1;
 static struct relayd_event ndp_event_solicit = {
 	.socket = -1,
@@ -223,6 +289,14 @@ void deinit_ndp_proxy(void)
 				struct ndp_neighbor, head);
 		free_neighbor(neighbor);
 	}
+	while (!list_empty(&mirrored_addrs)) {
+		struct mirrored_slave_addr *entry = list_first_entry(&mirrored_addrs,
+				struct mirrored_slave_addr, head);
+		send_mirrored_deladdr(rtnl_event.socket, entry->ifindex, &entry->addr,
+				entry->prefixlen);
+		list_del(&entry->head);
+		free(entry);
+	}
 	if (ping_socket >= 0) {
 		close(ping_socket);
 		ping_socket = -1;
@@ -241,6 +315,25 @@ static time_t ndp_monotonic_time(void)
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec;
+}
+
+/*
+ * Echo probes need a global source address on the egress interface, otherwise
+ * the kernel fails them with ENETUNREACH. The answer is cached per interface
+ * and invalidated by address events in handle_rtnetlink().
+ */
+static bool iface_has_global6(struct relayd_interface *iface)
+{
+	if (iface->ifindex <= 0)
+		return false;
+	if (!iface->global6_cached) {
+		struct relayd_ipaddr probe_ip;
+
+		iface->has_global6 = relayd_get_interface_addresses(iface->ifindex,
+				&probe_ip, 1) >= 1;
+		iface->global6_cached = true;
+	}
+	return iface->has_global6;
 }
 
 // Send an ICMP-ECHO. This is less for actually pinging but for the
@@ -340,14 +433,19 @@ static void handle_solicit(void *addr, void *data, size_t len,
 		// We will observe the neighbor cache to see results.
 
 		ssize_t sent = 0;
-		if (iface != &config->master)
-			sent += ping6(&req->nd_ns_target, &config->master);
+		/* config is const here, but master lives in the mutable global config */
+		struct relayd_interface *master =
+				(struct relayd_interface *)&config->master;
+		if (iface != master && iface_has_global6(master))
+			sent += ping6(&req->nd_ns_target, master);
 
-		for (size_t i = 0; i < config->slavecount; ++i)
+		for (size_t i = 0; i < config->slavecount; ++i) {
 			if ((!ns_is_dad || config->slaves[i].external == false)
-					&& iface != &config->slaves[i])
+					&& iface != &config->slaves[i]
+					&& iface_has_global6(&config->slaves[i]))
 				sent += ping6(&req->nd_ns_target,
 						&config->slaves[i]);
+		}
 
 		if (sent > 0) // Sent a ping, add pending neighbor entry
 			modify_neighbor(&req->nd_ns_target, NULL, true);
@@ -544,6 +642,8 @@ static void handle_rtnetlink(_unused void *addr, void *data, size_t len,
 		struct relayd_interface *iface;
 		if (!(iface = relayd_get_interface_by_index(ndm->ndm_ifindex)))
 			continue;
+		if (is_addr)
+			iface->global6_cached = false;
 
 		// Data to retrieve
 		size_t rta_offset = (is_addr) ? sizeof(*ifa) : sizeof(*ndm);
@@ -581,6 +681,10 @@ static void handle_rtnetlink(_unused void *addr, void *data, size_t len,
 			iface->pd_reconf = true;
 
 		if (config->enable_ndp_relay && is_addr && iface == &config->master) {
+			if (nh->nlmsg_type == RTM_NEWADDR &&
+					(ifa->ifa_flags & (IFA_F_DADFAILED | IFA_F_TENTATIVE)))
+				continue;
+
 			// Replay address changes on all slave interfaces
 			nh->nlmsg_flags = NLM_F_REQUEST;
 
@@ -590,6 +694,8 @@ static void handle_rtnetlink(_unused void *addr, void *data, size_t len,
 			for (size_t i = 0; i < config->slavecount; ++i) {
 				ifa->ifa_index = config->slaves[i].ifindex;
 				send(rtnl_event.socket, nh, nh->nlmsg_len, MSG_DONTWAIT);
+				record_mirrored_addr(config->slaves[i].ifindex, addr,
+						ifa->ifa_prefixlen, nh->nlmsg_type == RTM_NEWADDR);
 			}
 		}
 
