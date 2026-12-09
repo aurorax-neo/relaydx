@@ -37,7 +37,7 @@ sudo cmake --install cmake-build-linux --prefix /usr
 可使用以下命令下载并安装：
 
 ```sh
-VERSION=v0.2.1
+VERSION=v0.2.2
 TARGET=x86_64-unknown-linux-musl
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz.sha256"
@@ -58,7 +58,7 @@ TARGET=aarch64-unknown-linux-musl
 每个压缩包只有一个顶层目录，内部为简单的平铺结构：
 
 ```text
-relaydx-v0.2.1-x86_64-unknown-linux-musl/
+relaydx-v0.2.2-x86_64-unknown-linux-musl/
 ├── relaydx
 ├── relaydx.service
 ├── relaydx.default
@@ -91,7 +91,7 @@ sudo relaydx-update
 安装指定版本：
 
 ```sh
-sudo relaydx-update v0.2.1
+sudo relaydx-update v0.2.2
 ```
 
 如果 GitHub 访问较慢或被拦截，可使用会给 GitHub URL 加前缀的加速镜像，
@@ -99,7 +99,7 @@ sudo relaydx-update v0.2.1
 
 ```sh
 sudo relaydx-update --mirror https://ghfast.top
-sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.1
+sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.2
 ```
 
 也可以写进 `/etc/default/relaydx`：
@@ -437,7 +437,15 @@ DHCPv6 模式。
 
 #### `--ndp6 relay|off`
 
-在 `-u` 与 `-d` 之间启用或关闭邻居发现（NDP）代理。启用时要求指定 `-u`。
+在 `-u` 与 `-d` 之间启用或关闭邻居发现（NDP）代理。启用时要求指定 `-u`。从 `-u`
+镜像到 `-d` 的全局/ULA 地址（点对点 `peer` 地址取 `IFA_LOCAL` 本端 `/128`）会显式携带
+`noprefixroute`（`IFA_F_NOPREFIXROUTE`）与归属协议号 `IFA_PROTO` `169`，且不强制
+`nodad`（保留下游 DAD 冲突检测）：既不覆盖或在停机时误删管理员预设的下游地址，也会在
+`SIGKILL` 异常退出并更换上游前缀重启后自动对账清理旧镜像地址与旧路由。同时通过专属协议号
+`proto 169` 的 `ip -6 rule pref 32765 fwmark 0x524458 oif <downstream> lookup 16900` 在独立策略路由表
+`16900` 中以 `NLM_F_APPEND` 和单调时钟 `RTA_EXPIRES` 剩余寿命维护链路前缀探测路由
+（`metric 2048`），支持多 `-d` 共存，不污染主表或抢占上游 `metric 600` 及 off-link
+（`L=0`）默认路由，也不会在停机时误删外部路由。
 
 #### `--dns6 ADDR|local`
 

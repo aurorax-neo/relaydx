@@ -16,19 +16,55 @@
 #include <stdlib.h>
 #include <signal.h>
 #include <errno.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <arpa/inet.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <net/ethernet.h>
 #include <netinet/ip6.h>
 #include <netinet/icmp6.h>
 #include <netpacket/packet.h>
 
+#include <linux/fib_rules.h>
 #include <linux/rtnetlink.h>
 #include <linux/filter.h>
 #include "ra.h"
 #include "ndp.h"
+
+#ifndef IFA_F_MANAGETEMPADDR
+#define IFA_F_MANAGETEMPADDR 0x100
+#endif
+#ifndef IFA_F_NOPREFIXROUTE
+#define IFA_F_NOPREFIXROUTE 0x200
+#endif
+#ifndef FRA_OIFNAME
+#define FRA_OIFNAME 17
+#endif
+#ifndef FRA_PROTOCOL
+#define FRA_PROTOCOL 21
+#endif
+#ifndef RTA_EXPIRES
+#define RTA_EXPIRES 23
+#endif
+/* IFA_PROTO is an enum constant (not a macro) in Linux 5.18+ <linux/if_addr.h>. */
+#define RELAYDX_IFA_PROTO 11
+
+/*
+ * Downstream (-d) mirrored addresses carry IFA_F_NOPREFIXROUTE and IFA_PROTO
+ * RTPROT_RELAYDX (169) so the kernel never auto-generates a metric 256 route
+ * in RT_TABLE_MAIN and relaydx can distinguish addresses it created from
+ * pre-existing administrator addresses across restarts and SIGKILL crashes.
+ * On-link routes for SO_BINDTODEVICE NDP probes live in dedicated table 16900
+ * behind marked per-downstream rules ahead of main, stamped with
+ * RTPROT_RELAYDX (169) and monotonic RTA_EXPIRES deadlines.
+ */
+#define RTPROT_RELAYDX 169U
+#define NDP_SLAVE_ROUTE_TABLE 16900U
+#define NDP_SLAVE_RULE_PREF 32765U
+#define NDP_SOCKET_MARK 0x524458U
+#define NDP_SLAVE_PREFIX_METRIC 2048U
 
 
 static const struct relayd_config *config = NULL;
@@ -59,9 +95,164 @@ struct mirrored_slave_addr {
 	struct list_head head;
 	int ifindex;
 	struct in6_addr addr;
-	uint8_t prefixlen;
+	uint8_t addr_prefixlen;
+	uint8_t scope;
+	uint32_t master_flags;
+	struct in6_addr route_prefix;
+	uint8_t route_prefixlen;
+	struct timespec valid_until;
+	struct timespec preferred_until;
+	bool permanent;
+	bool preferred_permanent;
+	bool addr_installed;
+	bool slave_dad_failed;
+	bool stale;
+};
+struct foreign_slave_addr {
+	struct list_head head;
+	int ifindex;
+	struct in6_addr addr;
 };
 static struct list_head mirrored_addrs = LIST_HEAD_INIT(mirrored_addrs);
+static struct list_head foreign_slave_addrs = LIST_HEAD_INIT(foreign_slave_addrs);
+static bool slave_policy_installed = false;
+static bool kernel_has_ifa_proto = false;
+static int ping_socket = -1;
+
+static bool is_configured_slave_ifindex(int ifindex)
+{
+	if (!config || ifindex <= 0)
+		return false;
+	for (size_t i = 0; i < config->slavecount; ++i) {
+		if (config->slaves[i].ifindex == ifindex)
+			return true;
+	}
+	return false;
+}
+
+static bool is_foreign_slave_addr(int ifindex, const struct in6_addr *addr)
+{
+	struct foreign_slave_addr *entry;
+
+	list_for_each_entry(entry, &foreign_slave_addrs, head) {
+		if (entry->ifindex == ifindex &&
+				IN6_ARE_ADDR_EQUAL(&entry->addr, addr))
+			return true;
+	}
+	return false;
+}
+
+static void record_foreign_slave_addr(int ifindex, const struct in6_addr *addr,
+		bool add)
+{
+	struct foreign_slave_addr *entry, *tmp;
+
+	list_for_each_entry_safe(entry, tmp, &foreign_slave_addrs, head) {
+		if (entry->ifindex == ifindex &&
+				IN6_ARE_ADDR_EQUAL(&entry->addr, addr)) {
+			if (!add) {
+				list_del(&entry->head);
+				free(entry);
+			}
+			return;
+		}
+	}
+	if (!add)
+		return;
+	entry = calloc(1, sizeof(*entry));
+	if (!entry)
+		return;
+	entry->ifindex = ifindex;
+	entry->addr = *addr;
+	list_add_tail(&entry->head, &foreign_slave_addrs);
+}
+
+static void mask_ipv6_prefix(struct in6_addr *dst, const struct in6_addr *src,
+		uint8_t prefixlen)
+{
+	unsigned int full_bytes = prefixlen / 8U;
+	unsigned int rem_bits = prefixlen % 8U;
+
+	memset(dst, 0, sizeof(*dst));
+	if (full_bytes >= sizeof(dst->s6_addr)) {
+		*dst = *src;
+		return;
+	}
+	if (full_bytes > 0)
+		memcpy(dst->s6_addr, src->s6_addr, full_bytes);
+	if (rem_bits > 0) {
+		uint8_t mask = (uint8_t)(0xffU << (8U - rem_bits));
+		dst->s6_addr[full_bytes] = src->s6_addr[full_bytes] & mask;
+	}
+}
+
+static void send_mirrored_newaddr(int sock, int ifindex,
+		const struct in6_addr *addr, uint8_t prefixlen, uint8_t scope,
+		uint32_t master_flags, const struct ifa_cacheinfo *ci, bool replace)
+{
+	struct mirrored_newaddr_req {
+		struct nlmsghdr nh;
+		struct ifaddrmsg ifa;
+		struct rtattr rta_addr;
+		struct in6_addr addr;
+		struct rtattr rta_flags;
+		uint32_t flags;
+		struct rtattr rta_proto;
+		uint8_t proto;
+		uint8_t proto_pad[3];
+		struct rtattr rta_ci;
+		struct ifa_cacheinfo ci;
+	} req = {
+		.nh = {
+			.nlmsg_type = RTM_NEWADDR,
+			.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE |
+					(replace ? NLM_F_REPLACE : NLM_F_EXCL),
+			.nlmsg_seq = next_rtnl_seq(),
+		},
+		.ifa = {
+			.ifa_family = AF_INET6,
+			.ifa_prefixlen = prefixlen,
+			.ifa_scope = scope,
+			.ifa_index = (unsigned int)ifindex,
+		},
+		.rta_addr = {
+			.rta_len = sizeof(struct rtattr) + sizeof(struct in6_addr),
+			.rta_type = IFA_ADDRESS,
+		},
+		.addr = *addr,
+		.rta_flags = {
+			.rta_len = sizeof(struct rtattr) + sizeof(uint32_t),
+			.rta_type = IFA_FLAGS,
+		},
+		/*
+		 * Force IFA_F_NOPREFIXROUTE and strip IFA_F_MANAGETEMPADDR so the
+		 * kernel neither generates a metric 256 prefix route nor spawns
+		 * untracked temporary addresses on downstream interfaces. Preserve
+		 * IFA_F_NODAD only when upstream explicitly set it so downstream DAD
+		 * still detects pre-existing address conflicts on -d.
+		 */
+		.flags = IFA_F_NOPREFIXROUTE | (master_flags & IFA_F_NODAD),
+		.rta_proto = {
+			.rta_len = sizeof(struct rtattr) + sizeof(uint8_t),
+			.rta_type = RELAYDX_IFA_PROTO,
+		},
+		.proto = RTPROT_RELAYDX,
+		.rta_ci = {
+			.rta_len = sizeof(struct rtattr) + sizeof(struct ifa_cacheinfo),
+			.rta_type = IFA_CACHEINFO,
+		},
+	};
+	size_t req_len = ci ? sizeof(req) :
+			offsetof(struct mirrored_newaddr_req, rta_ci);
+
+	if (ci) {
+		req.ci.ifa_prefered = ci->ifa_prefered;
+		req.ci.ifa_valid = ci->ifa_valid;
+	}
+	req.nh.nlmsg_len = (uint32_t)req_len;
+	if (sock >= 0 && ifindex > 0)
+		send(sock, &req, req_len, MSG_DONTWAIT);
+}
 
 static void send_mirrored_deladdr(int sock, int ifindex,
 		const struct in6_addr *addr, uint8_t prefixlen)
@@ -94,34 +285,403 @@ static void send_mirrored_deladdr(int sock, int ifindex,
 		send(sock, &req, sizeof(req), MSG_DONTWAIT);
 }
 
-static void record_mirrored_addr(int ifindex, const struct in6_addr *addr,
-		uint8_t prefixlen, bool add)
+static void send_slave_oif_rule(int sock, const char *ifname, bool add)
 {
-	struct mirrored_slave_addr *entry, *tmp;
+	struct slave_rule_req {
+		struct nlmsghdr nh;
+		struct fib_rule_hdr frh;
+		struct rtattr rta_prio;
+		uint32_t prio;
+		struct rtattr rta_mark;
+		uint32_t mark;
+		struct rtattr rta_table;
+		uint32_t table;
+		struct rtattr rta_proto;
+		uint8_t proto;
+		uint8_t proto_pad[3];
+		struct rtattr rta_oif;
+		char oif[IFNAMSIZ];
+	} req;
+	size_t slen;
+	size_t req_len;
 
-	list_for_each_entry_safe(entry, tmp, &mirrored_addrs, head) {
-		if (entry->ifindex == ifindex && entry->prefixlen == prefixlen &&
-				IN6_ARE_ADDR_EQUAL(&entry->addr, addr)) {
-			if (!add) {
-				list_del(&entry->head);
-				free(entry);
-			}
-			return;
-		}
-	}
-	if (!add)
+	if (sock < 0 || !ifname || !ifname[0])
 		return;
-
-	entry = calloc(1, sizeof(*entry));
-	if (!entry)
-		return;
-	entry->ifindex = ifindex;
-	entry->addr = *addr;
-	entry->prefixlen = prefixlen;
-	list_add_tail(&entry->head, &mirrored_addrs);
+	slen = strnlen(ifname, IFNAMSIZ - 1) + 1;
+	memset(&req, 0, sizeof(req));
+	req.nh.nlmsg_type = add ? RTM_NEWRULE : RTM_DELRULE;
+	req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK |
+			(add ? (NLM_F_CREATE | NLM_F_EXCL) : 0);
+	req.nh.nlmsg_seq = next_rtnl_seq();
+	req.frh.family = AF_INET6;
+	req.frh.action = FR_ACT_TO_TBL;
+	req.rta_prio.rta_len = sizeof(struct rtattr) + sizeof(uint32_t);
+	req.rta_prio.rta_type = FRA_PRIORITY;
+	req.prio = NDP_SLAVE_RULE_PREF;
+	req.rta_mark.rta_len = sizeof(struct rtattr) + sizeof(uint32_t);
+	req.rta_mark.rta_type = FRA_FWMARK;
+	req.mark = NDP_SOCKET_MARK;
+	req.rta_table.rta_len = sizeof(struct rtattr) + sizeof(uint32_t);
+	req.rta_table.rta_type = FRA_TABLE;
+	req.table = NDP_SLAVE_ROUTE_TABLE;
+	req.rta_proto.rta_len = sizeof(struct rtattr) + sizeof(uint8_t);
+	req.rta_proto.rta_type = FRA_PROTOCOL;
+	req.proto = RTPROT_RELAYDX;
+	req.rta_oif.rta_len = (uint16_t)(sizeof(struct rtattr) + slen);
+	req.rta_oif.rta_type = FRA_OIFNAME;
+	memcpy(req.oif, ifname, slen - 1);
+	req_len = NLMSG_ALIGN(offsetof(struct slave_rule_req, oif) + slen);
+	req.nh.nlmsg_len = (uint32_t)req_len;
+	send(sock, &req, req_len, MSG_DONTWAIT);
 }
 
-static int ping_socket = -1;
+static void send_slave_prefix_route(int sock, int ifindex,
+		const struct in6_addr *prefix, uint8_t prefixlen, uint32_t metric,
+		uint32_t valid_lft, bool add)
+{
+	struct slave_route_req {
+		struct nlmsghdr nh;
+		struct rtmsg rtm;
+		struct rtattr rta_oif;
+		uint32_t ifindex;
+		struct rtattr rta_table;
+		uint32_t table;
+		struct rtattr rta_prio;
+		uint32_t prio;
+		struct rtattr rta_dst;
+		struct in6_addr dst;
+		struct rtattr rta_expires;
+		uint32_t expires;
+	} req = {
+		.nh = {
+			.nlmsg_type = add ? RTM_NEWROUTE : RTM_DELROUTE,
+			.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK |
+					(add ? (NLM_F_CREATE | NLM_F_APPEND) : 0),
+			.nlmsg_seq = next_rtnl_seq(),
+		},
+		.rtm = {
+			.rtm_family = AF_INET6,
+			.rtm_dst_len = prefixlen,
+			.rtm_table = RT_TABLE_UNSPEC,
+			.rtm_protocol = RTPROT_RELAYDX,
+			.rtm_scope = add ? RT_SCOPE_LINK : RT_SCOPE_NOWHERE,
+			.rtm_type = add ? RTN_UNICAST : 0,
+		},
+		.rta_oif = {
+			.rta_len = sizeof(struct rtattr) + sizeof(uint32_t),
+			.rta_type = RTA_OIF,
+		},
+		.ifindex = (uint32_t)ifindex,
+		.rta_table = {
+			.rta_len = sizeof(struct rtattr) + sizeof(uint32_t),
+			.rta_type = RTA_TABLE,
+		},
+		.table = NDP_SLAVE_ROUTE_TABLE,
+		.rta_prio = {
+			.rta_len = sizeof(struct rtattr) + sizeof(uint32_t),
+			.rta_type = RTA_PRIORITY,
+		},
+		.prio = metric ? metric : NDP_SLAVE_PREFIX_METRIC,
+		.rta_dst = {
+			.rta_len = sizeof(struct rtattr) + sizeof(struct in6_addr),
+			.rta_type = RTA_DST,
+		},
+		.dst = *prefix,
+		.rta_expires = {
+			.rta_len = sizeof(struct rtattr) + sizeof(uint32_t),
+			.rta_type = RTA_EXPIRES,
+		},
+	};
+	bool has_expires = add && valid_lft != 0xffffffffU;
+	size_t req_len = has_expires ? sizeof(req) :
+			offsetof(struct slave_route_req, rta_expires);
+
+	if (has_expires)
+		req.expires = valid_lft ? valid_lft : 1U;
+	req.nh.nlmsg_len = (uint32_t)req_len;
+	if (sock >= 0 && ifindex > 0 && prefixlen > 0)
+		send(sock, &req, req_len, MSG_DONTWAIT);
+}
+
+static bool is_mirrored_slave_addr(int ifindex, const struct in6_addr *addr)
+{
+	struct mirrored_slave_addr *entry;
+
+	list_for_each_entry(entry, &mirrored_addrs, head) {
+		if (entry->ifindex == ifindex && entry->addr_installed &&
+				IN6_ARE_ADDR_EQUAL(&entry->addr, addr))
+			return true;
+	}
+	return false;
+}
+
+static uint32_t remaining_valid_sec(const struct timespec *valid_until,
+		const struct timespec *now)
+{
+	time_t sec = valid_until->tv_sec - now->tv_sec;
+	long nsec = valid_until->tv_nsec - now->tv_nsec;
+
+	if (nsec < 0) {
+		--sec;
+		nsec += 1000000000L;
+	}
+	if (sec < 0 || (sec == 0 && nsec <= 0))
+		return 0;
+	if (nsec > 0)
+		++sec;
+	if ((uint64_t)sec >= 0xffffffffULL)
+		return 0xfffffffeU;
+	return (uint32_t)sec;
+}
+
+static void refresh_slave_prefix_route(int sock, int ifindex,
+		const struct in6_addr *prefix, uint8_t route_plen)
+{
+	struct mirrored_slave_addr *entry;
+	struct timespec now;
+	uint32_t max_valid = 0;
+	bool has_permanent = false;
+	bool any = false;
+
+	if (route_plen == 0 || route_plen >= 128)
+		return;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	list_for_each_entry(entry, &mirrored_addrs, head) {
+		if (entry->stale || entry->ifindex != ifindex ||
+				entry->route_prefixlen != route_plen ||
+				!IN6_ARE_ADDR_EQUAL(&entry->route_prefix, prefix))
+			continue;
+		if (entry->permanent) {
+			has_permanent = true;
+			any = true;
+		} else {
+			uint32_t rem = remaining_valid_sec(&entry->valid_until, &now);
+			if (rem > 0) {
+				any = true;
+				if (rem > max_valid)
+					max_valid = rem;
+			}
+		}
+	}
+
+	send_slave_prefix_route(sock, ifindex, prefix, route_plen,
+			NDP_SLAVE_PREFIX_METRIC, 0, false);
+	if (any)
+		send_slave_prefix_route(sock, ifindex, prefix, route_plen,
+				NDP_SLAVE_PREFIX_METRIC,
+				has_permanent ? 0xffffffffU : max_valid, true);
+}
+
+static void sync_mirrored_slave_addr(int sock, int ifindex,
+		const struct in6_addr *own_addr, uint8_t addr_plen,
+		const struct in6_addr *raw_prefix_src, uint8_t route_plen,
+		uint8_t scope, uint32_t master_flags, const struct ifa_cacheinfo *ci,
+		bool add)
+{
+	struct mirrored_slave_addr *entry = NULL, *iter;
+	struct in6_addr route_pfx = IN6ADDR_ANY_INIT;
+	bool has_route = (route_plen > 0 && route_plen < 128 &&
+			raw_prefix_src != NULL);
+	bool dad_failed = (master_flags & IFA_F_DADFAILED) != 0;
+	bool addr_ready = !(master_flags & (IFA_F_DADFAILED | IFA_F_TENTATIVE));
+
+	if (has_route)
+		mask_ipv6_prefix(&route_pfx, raw_prefix_src, route_plen);
+	else
+		route_plen = 0;
+
+	list_for_each_entry(iter, &mirrored_addrs, head) {
+		if (iter->ifindex == ifindex &&
+				IN6_ARE_ADDR_EQUAL(&iter->addr, own_addr)) {
+			entry = iter;
+			break;
+		}
+	}
+
+	if (!add || dad_failed) {
+		if (entry) {
+			bool was_installed = entry->addr_installed;
+			uint8_t installed_plen = entry->addr_prefixlen;
+			struct in6_addr old_pfx = entry->route_prefix;
+			uint8_t old_rplen = entry->route_prefixlen;
+
+			list_del(&entry->head);
+			free(entry);
+			if (was_installed)
+				send_mirrored_deladdr(sock, ifindex, own_addr, installed_plen);
+			if (old_rplen > 0)
+				refresh_slave_prefix_route(sock, ifindex, &old_pfx, old_rplen);
+		}
+		return;
+	}
+
+	if (!entry) {
+		entry = calloc(1, sizeof(*entry));
+		if (!entry)
+			return;
+		entry->ifindex = ifindex;
+		entry->addr = *own_addr;
+		entry->addr_prefixlen = addr_plen;
+		list_add_tail(&entry->head, &mirrored_addrs);
+	} else if (entry->route_prefixlen > 0 &&
+			(entry->route_prefixlen != route_plen ||
+			!IN6_ARE_ADDR_EQUAL(&entry->route_prefix, &route_pfx))) {
+		struct in6_addr old_pfx = entry->route_prefix;
+		uint8_t old_rplen = entry->route_prefixlen;
+
+		entry->route_prefixlen = 0;
+		entry->stale = false;
+		refresh_slave_prefix_route(sock, ifindex, &old_pfx, old_rplen);
+	}
+
+	entry->stale = false;
+	entry->scope = scope;
+	entry->master_flags = master_flags;
+	entry->route_prefix = route_pfx;
+	entry->route_prefixlen = route_plen;
+	if (!ci || (ci->ifa_valid == 0xffffffffU &&
+			ci->ifa_prefered == 0xffffffffU)) {
+		entry->permanent = true;
+		entry->preferred_permanent = true;
+	} else {
+		struct timespec now;
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (ci->ifa_valid == 0xffffffffU) {
+			entry->permanent = true;
+		} else {
+			entry->permanent = false;
+			entry->valid_until.tv_sec = now.tv_sec + (time_t)ci->ifa_valid;
+			entry->valid_until.tv_nsec = now.tv_nsec;
+		}
+		if (ci->ifa_prefered == 0xffffffffU) {
+			entry->preferred_permanent = true;
+		} else {
+			entry->preferred_permanent = false;
+			entry->preferred_until.tv_sec =
+					now.tv_sec + (time_t)ci->ifa_prefered;
+			entry->preferred_until.tv_nsec = now.tv_nsec;
+		}
+	}
+
+	if (!is_foreign_slave_addr(ifindex, own_addr)) {
+		if (addr_ready) {
+			if (entry->addr_installed && entry->addr_prefixlen != addr_plen) {
+				send_mirrored_deladdr(sock, ifindex, own_addr,
+						entry->addr_prefixlen);
+				entry->addr_installed = false;
+			}
+			if (!entry->addr_installed)
+				entry->slave_dad_failed = false;
+			send_mirrored_newaddr(sock, ifindex, own_addr, addr_plen, scope,
+					master_flags, ci, entry->addr_installed);
+			entry->addr_prefixlen = addr_plen;
+			entry->addr_installed = true;
+		} else if (!entry->addr_installed) {
+			entry->addr_prefixlen = addr_plen;
+		}
+	} else if (!entry->addr_installed) {
+		entry->addr_prefixlen = addr_plen;
+	}
+	if (route_plen > 0)
+		refresh_slave_prefix_route(sock, ifindex, &route_pfx, route_plen);
+}
+
+static void relinquish_mirrored_slave_addr(int ifindex,
+		const struct in6_addr *own_addr)
+{
+	struct mirrored_slave_addr *entry;
+
+	list_for_each_entry(entry, &mirrored_addrs, head) {
+		if (entry->ifindex == ifindex &&
+				IN6_ARE_ADDR_EQUAL(&entry->addr, own_addr)) {
+			entry->addr_installed = false;
+			break;
+		}
+	}
+}
+
+static void mark_slave_addr_dad_failed(int ifindex,
+		const struct in6_addr *own_addr)
+{
+	struct mirrored_slave_addr *entry;
+
+	list_for_each_entry(entry, &mirrored_addrs, head) {
+		if (entry->ifindex == ifindex &&
+				IN6_ARE_ADDR_EQUAL(&entry->addr, own_addr)) {
+			entry->slave_dad_failed = true;
+			break;
+		}
+	}
+}
+
+static bool restore_mirrored_slave_addr(int sock, int ifindex,
+		const struct in6_addr *own_addr)
+{
+	struct relayd_interface *siface;
+	struct mirrored_slave_addr *entry;
+	struct ifa_cacheinfo ci_buf;
+	const struct ifa_cacheinfo *ci_ptr = NULL;
+
+	if (is_foreign_slave_addr(ifindex, own_addr))
+		return false;
+
+	siface = relayd_get_interface_by_index(ifindex);
+	if (!siface)
+		return false;
+	if (ping_socket >= 0) {
+		struct ifreq ifr = {0};
+
+		memcpy(ifr.ifr_name, siface->ifname, sizeof(ifr.ifr_name) - 1);
+		if (ioctl(ping_socket, SIOCGIFFLAGS, &ifr) < 0 ||
+				!(ifr.ifr_flags & IFF_UP))
+			return false;
+	}
+
+	list_for_each_entry(entry, &mirrored_addrs, head) {
+		if (entry->stale || entry->ifindex != ifindex ||
+				!IN6_ARE_ADDR_EQUAL(&entry->addr, own_addr))
+			continue;
+		if (entry->addr_installed || entry->slave_dad_failed)
+			return false;
+		if (entry->master_flags & (IFA_F_DADFAILED | IFA_F_TENTATIVE))
+			return false;
+
+		if (!entry->permanent || !entry->preferred_permanent) {
+			struct timespec now;
+			uint32_t rem_valid = 0xffffffffU;
+			uint32_t rem_pref = 0xffffffffU;
+
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			if (!entry->permanent) {
+				rem_valid = remaining_valid_sec(&entry->valid_until, &now);
+				if (rem_valid == 0)
+					return false;
+			}
+			if (!entry->preferred_permanent) {
+				rem_pref = remaining_valid_sec(&entry->preferred_until, &now);
+				if (rem_pref > rem_valid)
+					rem_pref = rem_valid;
+			}
+			memset(&ci_buf, 0, sizeof(ci_buf));
+			ci_buf.ifa_valid = rem_valid;
+			ci_buf.ifa_prefered = rem_pref;
+			ci_ptr = &ci_buf;
+		}
+
+		send_mirrored_newaddr(sock, ifindex, &entry->addr,
+				entry->addr_prefixlen, entry->scope, entry->master_flags,
+				ci_ptr, false);
+		entry->addr_installed = true;
+		siface->global6_cached = false;
+		if (entry->route_prefixlen > 0)
+			refresh_slave_prefix_route(sock, ifindex, &entry->route_prefix,
+					entry->route_prefixlen);
+		return true;
+	}
+	return false;
+}
+
 static struct relayd_event ndp_event_solicit = {
 	.socket = -1,
 	.handle_dgram = handle_solicit,
@@ -248,6 +808,296 @@ static void rtnl_drain_pending(void)
 	}
 }
 
+/*
+ * Reconcile leftover state on configured downstream (-d) interfaces before
+ * importing current upstream addresses:
+ *   1. purge_stale_slave_routes() removes any table 16900 RTPROT_RELAYDX (169)
+ *      prefix routes left behind by an earlier SIGKILLed relaydx instance while
+ *      leaving foreign routes untouched;
+ *   2. pre_scan_slave_addrs() classifies existing downstream addresses via
+ *      IFA_PROTO: foreign/admin addresses (proto != 169) are recorded so
+ *      relaydx never overwrites or deletes them, while leftover proto 169
+ *      addresses are marked stale and swept by sweep_stale_mirrored_addrs()
+ *      unless the current upstream interface still holds them.
+ */
+static int purge_stale_slave_routes(void)
+{
+	struct stale_slave_route {
+		struct list_head head;
+		int ifindex;
+		struct in6_addr dst;
+		uint8_t dst_len;
+		uint32_t prio;
+	};
+	static uint8_t buf[32768];
+	struct list_head stale_routes = LIST_HEAD_INIT(stale_routes);
+	struct stale_slave_route *sr, *tmp;
+	uint32_t seq = next_rtnl_seq();
+	int status = 0;
+	struct {
+		struct nlmsghdr nh;
+		struct rtmsg rtm;
+	} req = {
+		.nh = {
+			.nlmsg_len = sizeof(req),
+			.nlmsg_type = RTM_GETROUTE,
+			.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP,
+			.nlmsg_seq = seq,
+		},
+		.rtm = {.rtm_family = AF_INET6},
+	};
+
+	if (send(rtnl_event.socket, &req, sizeof(req), 0) != (ssize_t)sizeof(req)) {
+		syslog(LOG_ERR, "Failed to request IPv6 route reconciliation dump: %s",
+				strerror(errno));
+		return -1;
+	}
+
+	for (;;) {
+		ssize_t len = recv(rtnl_event.socket, buf, sizeof(buf), 0);
+		bool done = false;
+
+		if (len < 0) {
+			if (errno == EINTR || errno == ENOBUFS)
+				continue;
+			syslog(LOG_ERR, "Failed to read IPv6 route reconciliation dump: %s",
+					strerror(errno));
+			status = -1;
+			break;
+		}
+
+		size_t rem = (size_t)len;
+		for (struct nlmsghdr *nh = (struct nlmsghdr *)buf;
+				NLMSG_OK(nh, rem); nh = NLMSG_NEXT(nh, rem)) {
+			if (nh->nlmsg_seq != seq)
+				continue;
+			if (nh->nlmsg_type == NLMSG_DONE) {
+				done = true;
+				continue;
+			}
+			if (nh->nlmsg_type == NLMSG_ERROR) {
+				done = true;
+				if (NLMSG_PAYLOAD(nh, 0) >= sizeof(struct nlmsgerr)) {
+					const struct nlmsgerr *err = NLMSG_DATA(nh);
+					if (err->error < 0) {
+						syslog(LOG_ERR,
+								"IPv6 route reconciliation dump failed: %s",
+								strerror(-err->error));
+						status = -1;
+					}
+				} else {
+					status = -1;
+				}
+				continue;
+			}
+			if (nh->nlmsg_type != RTM_NEWROUTE ||
+					NLMSG_PAYLOAD(nh, 0) < sizeof(struct rtmsg))
+				continue;
+
+			const struct rtmsg *rtm = NLMSG_DATA(nh);
+			if (rtm->rtm_family != AF_INET6 ||
+					rtm->rtm_protocol != RTPROT_RELAYDX ||
+					rtm->rtm_dst_len == 0 || rtm->rtm_dst_len >= 128)
+				continue;
+
+			uint32_t table = rtm->rtm_table;
+			uint32_t oif = 0;
+			uint32_t prio = 0;
+			struct in6_addr dst = IN6ADDR_ANY_INIT;
+			bool has_dst = false;
+			ssize_t alen = NLMSG_PAYLOAD(nh, sizeof(*rtm));
+
+			for (struct rtattr *rta =
+					(struct rtattr *)(((uint8_t *)rtm) + sizeof(*rtm));
+					RTA_OK(rta, alen); rta = RTA_NEXT(rta, alen)) {
+				if (rta->rta_type == RTA_TABLE &&
+						RTA_PAYLOAD(rta) >= sizeof(table))
+					memcpy(&table, RTA_DATA(rta), sizeof(table));
+				else if (rta->rta_type == RTA_OIF &&
+						RTA_PAYLOAD(rta) >= sizeof(oif))
+					memcpy(&oif, RTA_DATA(rta), sizeof(oif));
+				else if (rta->rta_type == RTA_PRIORITY &&
+						RTA_PAYLOAD(rta) >= sizeof(prio))
+					memcpy(&prio, RTA_DATA(rta), sizeof(prio));
+				else if (rta->rta_type == RTA_DST &&
+						RTA_PAYLOAD(rta) >= sizeof(dst)) {
+					memcpy(&dst, RTA_DATA(rta), sizeof(dst));
+					has_dst = true;
+				}
+			}
+
+			if (table != NDP_SLAVE_ROUTE_TABLE || !has_dst ||
+					!is_configured_slave_ifindex((int)oif))
+				continue;
+
+			sr = calloc(1, sizeof(*sr));
+			if (!sr)
+				continue;
+			sr->ifindex = (int)oif;
+			sr->dst = dst;
+			sr->dst_len = rtm->rtm_dst_len;
+			sr->prio = prio;
+			list_add_tail(&sr->head, &stale_routes);
+		}
+		if (done)
+			break;
+	}
+
+	list_for_each_entry_safe(sr, tmp, &stale_routes, head) {
+		if (status == 0)
+			send_slave_prefix_route(rtnl_event.socket, sr->ifindex, &sr->dst,
+					sr->dst_len, sr->prio, 0, false);
+		list_del(&sr->head);
+		free(sr);
+	}
+	return status;
+}
+
+static int pre_scan_slave_addrs(void)
+{
+	static uint8_t buf[32768];
+	uint32_t seq = next_rtnl_seq();
+	struct {
+		struct nlmsghdr nh;
+		struct ifaddrmsg ifa;
+	} req = {
+		.nh = {
+			.nlmsg_len = sizeof(req),
+			.nlmsg_type = RTM_GETADDR,
+			.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP,
+			.nlmsg_seq = seq,
+		},
+		.ifa = {.ifa_family = AF_INET6},
+	};
+
+	if (send(rtnl_event.socket, &req, sizeof(req), 0) != (ssize_t)sizeof(req)) {
+		syslog(LOG_ERR, "Failed to request downstream IPv6 address scan: %s",
+				strerror(errno));
+		return -1;
+	}
+
+	for (;;) {
+		ssize_t len = recv(rtnl_event.socket, buf, sizeof(buf), 0);
+		bool done = false;
+		int status = 0;
+
+		if (len < 0) {
+			if (errno == EINTR || errno == ENOBUFS)
+				continue;
+			syslog(LOG_ERR, "Failed to read downstream IPv6 address scan: %s",
+					strerror(errno));
+			return -1;
+		}
+
+		size_t rem = (size_t)len;
+		for (struct nlmsghdr *nh = (struct nlmsghdr *)buf;
+				NLMSG_OK(nh, rem); nh = NLMSG_NEXT(nh, rem)) {
+			if (nh->nlmsg_seq != seq)
+				continue;
+			if (nh->nlmsg_type == NLMSG_DONE) {
+				done = true;
+				continue;
+			}
+			if (nh->nlmsg_type == NLMSG_ERROR) {
+				done = true;
+				if (NLMSG_PAYLOAD(nh, 0) >= sizeof(struct nlmsgerr)) {
+					const struct nlmsgerr *err = NLMSG_DATA(nh);
+					if (err->error < 0) {
+						syslog(LOG_ERR,
+								"Downstream IPv6 address scan failed: %s",
+								strerror(-err->error));
+						status = -1;
+					}
+				} else {
+					status = -1;
+				}
+				continue;
+			}
+			if (nh->nlmsg_type != RTM_NEWADDR ||
+					NLMSG_PAYLOAD(nh, 0) < sizeof(struct ifaddrmsg))
+				continue;
+
+			const struct ifaddrmsg *ifa = NLMSG_DATA(nh);
+			if (ifa->ifa_family != AF_INET6)
+				continue;
+
+			const struct in6_addr *addr = NULL;
+			const struct in6_addr *local_addr = NULL;
+			uint8_t addr_proto = 0;
+			ssize_t alen = NLMSG_PAYLOAD(nh, sizeof(*ifa));
+
+			for (struct rtattr *rta =
+					(struct rtattr *)(((uint8_t *)ifa) + sizeof(*ifa));
+					RTA_OK(rta, alen); rta = RTA_NEXT(rta, alen)) {
+				if (rta->rta_type == IFA_ADDRESS &&
+						RTA_PAYLOAD(rta) >= sizeof(*addr))
+					addr = RTA_DATA(rta);
+				else if (rta->rta_type == IFA_LOCAL &&
+						RTA_PAYLOAD(rta) >= sizeof(*local_addr))
+					local_addr = RTA_DATA(rta);
+				else if (rta->rta_type == RELAYDX_IFA_PROTO &&
+						RTA_PAYLOAD(rta) >= sizeof(addr_proto)) {
+					addr_proto = *(const uint8_t *)RTA_DATA(rta);
+					kernel_has_ifa_proto = true;
+				}
+			}
+
+			if (!is_configured_slave_ifindex((int)ifa->ifa_index))
+				continue;
+
+			const struct in6_addr *own_addr = local_addr ? local_addr : addr;
+			if (!own_addr || IN6_IS_ADDR_LINKLOCAL(own_addr) ||
+					IN6_IS_ADDR_MULTICAST(own_addr))
+				continue;
+
+			if (addr_proto == RTPROT_RELAYDX) {
+				bool has_peer = local_addr && addr &&
+						!IN6_ARE_ADDR_EQUAL(local_addr, addr);
+				uint8_t plen = has_peer ? 128 : ifa->ifa_prefixlen;
+				struct mirrored_slave_addr *entry = NULL, *iter;
+
+				list_for_each_entry(iter, &mirrored_addrs, head) {
+					if (iter->ifindex == (int)ifa->ifa_index &&
+							IN6_ARE_ADDR_EQUAL(&iter->addr, own_addr)) {
+						entry = iter;
+						break;
+					}
+				}
+				if (!entry) {
+					entry = calloc(1, sizeof(*entry));
+					if (!entry)
+						continue;
+					entry->ifindex = (int)ifa->ifa_index;
+					entry->addr = *own_addr;
+					list_add_tail(&entry->head, &mirrored_addrs);
+				}
+				entry->addr_prefixlen = plen;
+				entry->addr_installed = true;
+				entry->stale = true;
+			} else {
+				record_foreign_slave_addr((int)ifa->ifa_index, own_addr, true);
+			}
+		}
+		if (done)
+			return status;
+	}
+}
+
+static void sweep_stale_mirrored_addrs(void)
+{
+	struct mirrored_slave_addr *entry, *tmp;
+
+	list_for_each_entry_safe(entry, tmp, &mirrored_addrs, head) {
+		if (!entry->stale)
+			continue;
+		if (entry->addr_installed)
+			send_mirrored_deladdr(rtnl_event.socket, entry->ifindex,
+					&entry->addr, entry->addr_prefixlen);
+		list_del(&entry->head);
+		free(entry);
+	}
+}
+
 
 // Initialize NDP-proxy
 int init_ndp_proxy(const struct relayd_config *relayd_config)
@@ -341,6 +1191,12 @@ int init_ndp_proxy(const struct relayd_config *relayd_config)
 		goto error;
 	}
 
+	uint32_t mark = NDP_SOCKET_MARK;
+	if (setsockopt(ping_socket, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) < 0) {
+		syslog(LOG_ERR, "Unable to mark NDP socket: %s", strerror(errno));
+		goto error;
+	}
+
 	int val = 2;
 	setsockopt(ping_socket, IPPROTO_RAW, IPV6_CHECKSUM, &val, sizeof(val));
 
@@ -363,9 +1219,18 @@ int init_ndp_proxy(const struct relayd_config *relayd_config)
 	setsockopt(rtnl_event.socket, SOL_NETLINK,
 			NETLINK_ADD_MEMBERSHIP, &group, sizeof(group));
 
-	// Synthesize initial address and neighbor events sequentially
-	if (rtnl_sync_dump(RTM_GETADDR, "address") < 0 ||
-			rtnl_sync_dump(RTM_GETNEIGH, "neighbor") < 0)
+	slave_policy_installed = true;
+	for (size_t i = 0; i < config->slavecount; ++i)
+		send_slave_oif_rule(rtnl_event.socket, config->slaves[i].ifname, true);
+
+	// Reconcile leftover downstream state and synthesize initial address and
+	// neighbor events sequentially
+	if (purge_stale_slave_routes() < 0 ||
+			pre_scan_slave_addrs() < 0 ||
+			rtnl_sync_dump(RTM_GETADDR, "address") < 0)
+		goto error;
+	sweep_stale_mirrored_addrs();
+	if (rtnl_sync_dump(RTM_GETNEIGH, "neighbor") < 0)
 		goto error;
 
 	rtnl_drain_pending();
@@ -391,10 +1256,24 @@ void deinit_ndp_proxy(void)
 	while (!list_empty(&mirrored_addrs)) {
 		struct mirrored_slave_addr *entry = list_first_entry(&mirrored_addrs,
 				struct mirrored_slave_addr, head);
-		send_mirrored_deladdr(rtnl_event.socket, entry->ifindex, &entry->addr,
-				entry->prefixlen);
-		list_del(&entry->head);
-		free(entry);
+		int ifindex = entry->ifindex;
+		struct in6_addr addr = entry->addr;
+		uint8_t addr_plen = entry->addr_prefixlen;
+
+		sync_mirrored_slave_addr(rtnl_event.socket, ifindex, &addr, addr_plen,
+				NULL, 0, RT_SCOPE_UNIVERSE, 0, NULL, false);
+	}
+	while (!list_empty(&foreign_slave_addrs)) {
+		struct foreign_slave_addr *f = list_first_entry(&foreign_slave_addrs,
+				struct foreign_slave_addr, head);
+		list_del(&f->head);
+		free(f);
+	}
+	if (config && slave_policy_installed) {
+		for (size_t i = 0; i < config->slavecount; ++i)
+			send_slave_oif_rule(rtnl_event.socket, config->slaves[i].ifname,
+					false);
+		slave_policy_installed = false;
 	}
 	if (ping_socket >= 0) {
 		close(ping_socket);
@@ -489,6 +1368,20 @@ static void handle_solicit(void *addr, void *data, size_t len,
 	if (!memcmp(ll->sll_addr, mac, sizeof(mac)) &&
 			ll->sll_pkttype != PACKET_OUTGOING)
 		return; // Looped back
+
+	/*
+	 * Outgoing DAD probes (ip6_src == ::) are link-scoped kernel checks for
+	 * the local interface itself (mirrored downstream addresses run their own
+	 * DAD on -d); do not self-answer or turn them into ping6 echo probes.
+	 */
+	if (ns_is_dad && ll->sll_pkttype == PACKET_OUTGOING)
+		return;
+
+	/*
+	 * Drain any pending RTNL address/neighbor events from the same epoll tick
+	 * so new upstream SLAAC prefixes are already in table 16900 before probing.
+	 */
+	rtnl_drain_pending();
 
 	time_t now = ndp_monotonic_time();
 
@@ -765,29 +1658,92 @@ static void handle_rtnetlink(_unused void *addr, void *data, size_t len,
 		uint16_t atype = (is_addr) ? IFA_ADDRESS : NDA_DST;
 		ssize_t alen = NLMSG_PAYLOAD(nh, rta_offset);
 		struct in6_addr *addr = NULL;
+		struct in6_addr *local_addr = NULL;
+		uint32_t addr_flags = is_addr ? ifa->ifa_flags : 0;
+		uint8_t addr_proto = 0;
+		const struct ifa_cacheinfo *cacheinfo = NULL;
 
 		for (struct rtattr *rta = (void*)(((uint8_t*)ndm) + rta_offset);
-				RTA_OK(rta, alen); rta = RTA_NEXT(rta, alen))
+				RTA_OK(rta, alen); rta = RTA_NEXT(rta, alen)) {
 			if (rta->rta_type == atype &&
 					RTA_PAYLOAD(rta) >= sizeof(*addr))
 				addr = RTA_DATA(rta);
+			else if (is_addr && rta->rta_type == IFA_LOCAL &&
+					RTA_PAYLOAD(rta) >= sizeof(*local_addr))
+				local_addr = RTA_DATA(rta);
+			else if (is_addr && rta->rta_type == IFA_FLAGS &&
+					RTA_PAYLOAD(rta) >= sizeof(addr_flags))
+				memcpy(&addr_flags, RTA_DATA(rta), sizeof(addr_flags));
+			else if (is_addr && rta->rta_type == RELAYDX_IFA_PROTO &&
+					RTA_PAYLOAD(rta) >= sizeof(addr_proto)) {
+				addr_proto = *(const uint8_t *)RTA_DATA(rta);
+				kernel_has_ifa_proto = true;
+			}
+			else if (is_addr && rta->rta_type == IFA_CACHEINFO &&
+					RTA_PAYLOAD(rta) >= sizeof(*cacheinfo))
+				cacheinfo = RTA_DATA(rta);
+		}
+
+		struct in6_addr *own_addr = (is_addr && local_addr) ? local_addr : addr;
 
 		// Address not specified or unrelated
-		if (!addr || IN6_IS_ADDR_LINKLOCAL(addr) ||
-				IN6_IS_ADDR_MULTICAST(addr))
+		if (!own_addr || IN6_IS_ADDR_LINKLOCAL(own_addr) ||
+				IN6_IS_ADDR_MULTICAST(own_addr))
 			continue;
+
+		bool has_peer = is_addr && local_addr && addr &&
+				!IN6_ARE_ADDR_EQUAL(local_addr, addr);
+		uint8_t mirror_plen = is_addr ?
+				(has_peer ? 128 : ifa->ifa_prefixlen) : 128;
+		bool self_mirrored = config->enable_ndp_relay && is_addr &&
+				iface != &config->master &&
+				(kernel_has_ifa_proto ? (addr_proto == RTPROT_RELAYDX) :
+				is_mirrored_slave_addr(iface->ifindex, own_addr));
+
+		if (config->enable_ndp_relay && is_addr &&
+				iface != &config->master && !self_mirrored) {
+			bool foreign_add = (nh->nlmsg_type == RTM_NEWADDR);
+
+			record_foreign_slave_addr(iface->ifindex, own_addr, foreign_add);
+			if (foreign_add)
+				relinquish_mirrored_slave_addr(iface->ifindex, own_addr);
+		}
+
+		if (self_mirrored && nh->nlmsg_type == RTM_NEWADDR &&
+				(addr_flags & IFA_F_DADFAILED)) {
+			char dupbuf[INET6_ADDRSTRLEN];
+
+			mark_slave_addr_dad_failed(iface->ifindex, own_addr);
+			inet_ntop(AF_INET6, own_addr, dupbuf, sizeof(dupbuf));
+			syslog(LOG_WARNING,
+					"Duplicate IPv6 address %s detected on downstream %s",
+					dupbuf, iface->ifname);
+		}
 
 		// Check for states
 		bool add;
 		if (is_addr)
-			add = (nh->nlmsg_type == RTM_NEWADDR);
+			add = (nh->nlmsg_type == RTM_NEWADDR &&
+					!(addr_flags & (IFA_F_DADFAILED | IFA_F_TENTATIVE)));
 		else
 			add = (nh->nlmsg_type == RTM_NEWNEIGH && (ndm->ndm_state &
 				(NUD_REACHABLE | NUD_STALE | NUD_DELAY | NUD_PROBE
 						| NUD_PERMANENT | NUD_NOARP)));
 
-		if (config->enable_ndp_relay)
-			modify_neighbor(addr, iface, add);
+		if (config->enable_ndp_relay && !self_mirrored)
+			modify_neighbor(own_addr, iface, add);
+
+		if (config->enable_ndp_relay && is_addr &&
+				iface != &config->master &&
+				nh->nlmsg_type == RTM_DELADDR) {
+			if (self_mirrored)
+				relinquish_mirrored_slave_addr(iface->ifindex, own_addr);
+			if (restore_mirrored_slave_addr(rtnl_event.socket,
+					iface->ifindex, own_addr) && !self_mirrored) {
+				modify_neighbor(own_addr,
+						(struct relayd_interface *)&config->master, true);
+			}
+		}
 
 		if (is_addr && config->enable_router_discovery_server)
 			raise(SIGUSR1); // Inform about a change in addresses
@@ -796,21 +1752,16 @@ static void handle_rtnetlink(_unused void *addr, void *data, size_t len,
 			iface->pd_reconf = true;
 
 		if (config->enable_ndp_relay && is_addr && iface == &config->master) {
-			if (nh->nlmsg_type == RTM_NEWADDR &&
-					(ifa->ifa_flags & (IFA_F_DADFAILED | IFA_F_TENTATIVE)))
-				continue;
-
-			// Replay address changes on all slave interfaces
-			nh->nlmsg_flags = NLM_F_REQUEST;
-
-			if (nh->nlmsg_type == RTM_NEWADDR)
-				nh->nlmsg_flags |= NLM_F_CREATE | NLM_F_REPLACE;
+			const struct in6_addr *route_src = (addr &&
+					!IN6_IS_ADDR_LINKLOCAL(addr) &&
+					!IN6_IS_ADDR_MULTICAST(addr)) ? addr : NULL;
 
 			for (size_t i = 0; i < config->slavecount; ++i) {
-				ifa->ifa_index = config->slaves[i].ifindex;
-				send(rtnl_event.socket, nh, nh->nlmsg_len, MSG_DONTWAIT);
-				record_mirrored_addr(config->slaves[i].ifindex, addr,
-						ifa->ifa_prefixlen, nh->nlmsg_type == RTM_NEWADDR);
+				sync_mirrored_slave_addr(rtnl_event.socket,
+						config->slaves[i].ifindex, own_addr, mirror_plen,
+						route_src, ifa->ifa_prefixlen, ifa->ifa_scope,
+						addr_flags, cacheinfo,
+						nh->nlmsg_type == RTM_NEWADDR);
 			}
 		}
 

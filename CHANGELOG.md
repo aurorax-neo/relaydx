@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-09
+
+### 🐛 Bug Fixes
+- 修复上游 `-u` 由 NetworkManager 等用户态网络管理器附加 `IFA_F_NOPREFIXROUTE`（以及切热点新前缀尚处 DAD 窗口期）时，NDP 代理在下游 `-d` 接口触发 `Network is unreachable` 的问题：下游镜像地址固定设置 `IFA_F_NOPREFIXROUTE` 与 `IFA_PROTO`（`169`）归属标记（剥离 `IFA_F_MANAGETEMPADDR`，点对点 `peer` 地址仅镜像 `IFA_LOCAL` 本端 `/128`，不强制 `IFA_F_NODAD` 以保留下游地址冲突检测；管理员预设或运行期接管的下游地址不被覆盖或停机误删，管理员撤销下游地址或外部直接删除下游镜像地址后若上游仍持有该地址则自动恢复镜像，并在 `SIGKILL` 重启后自动对账清理旧镜像地址与旧 `proto 169` 路由），同时通过 `ip -6 rule pref 32765 fwmark 0x524458 oif <iface> lookup 16900` 在独立策略路由表中以 `NLM_F_APPEND` 与基于 `CLOCK_MONOTONIC` 的 `RTA_EXPIRES` 剩余生存期维护多下游共存的链路前缀探测路由，不污染主表或抢占上游路由、停机不误删外部路由，并保留混合模式下镜像地址触发的 RA/DHCPv6 前缀刷新
+
 ## [0.2.1] - 2026-12-08
 
 ### 🐛 Bug Fixes

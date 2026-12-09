@@ -39,7 +39,7 @@ Official release binaries are fully static musl builds, so they do not require
 a particular glibc version. For x86-64 Linux, download and install with:
 
 ```sh
-VERSION=v0.2.1
+VERSION=v0.2.2
 TARGET=x86_64-unknown-linux-musl
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz.sha256"
@@ -60,7 +60,7 @@ TARGET=aarch64-unknown-linux-musl
 Each archive has one top-level directory with a flat layout:
 
 ```text
-relaydx-v0.2.1-x86_64-unknown-linux-musl/
+relaydx-v0.2.2-x86_64-unknown-linux-musl/
 ├── relaydx
 ├── relaydx.service
 ├── relaydx.default
@@ -93,7 +93,7 @@ sudo relaydx-update
 Install a specific release:
 
 ```sh
-sudo relaydx-update v0.2.1
+sudo relaydx-update v0.2.2
 ```
 
 If GitHub is slow or blocked, use a download mirror that prefixes GitHub URLs,
@@ -101,7 +101,7 @@ such as `https://ghfast.top`:
 
 ```sh
 sudo relaydx-update --mirror https://ghfast.top
-sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.1
+sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.2
 ```
 
 The same variable can be stored in `/etc/default/relaydx`:
@@ -507,7 +507,20 @@ DHCPv6 mode.
 
 #### `--ndp6 relay|off`
 
-Neighbor Discovery proxy mode between `-u` and `-d`. Requires `-u`.
+Neighbor Discovery proxy mode between `-u` and `-d`. Requires `-u`. Global/ULA
+addresses mirrored from `-u` onto `-d` (using the local `IFA_LOCAL` `/128`
+endpoint on point-to-point peer links) are installed with `noprefixroute`
+(`IFA_F_NOPREFIXROUTE`) and `IFA_PROTO` `169` without forcing `nodad`, so
+downstream DAD still detects address conflicts, pre-existing administrator
+addresses on `-d` are never overwritten or deleted on shutdown, and stale
+mirrored prefixes left behind by `SIGKILL` are reconciled on restart. On-link
+probe routes (`proto 169`, `metric 2048`, carrying monotonic `RTA_EXPIRES`
+deadlines for dynamic addresses) are kept in policy routing table `16900` behind
+`ip -6 rule pref 32765 fwmark 0x524458 oif <downstream> lookup 16900 proto 169`.
+The NDP socket uses this mark so its probes reach on-link peers even when the
+main table has a downstream default gateway. Unmarked traffic skips the rule, avoiding
+`RT_TABLE_MAIN` pollution, upstream route hijacking, foreign route deletion on
+stop, or stale routes after `SIGKILL`.
 
 #### `--dns6 ADDR|local`
 
