@@ -39,7 +39,7 @@ Official release binaries are fully static musl builds, so they do not require
 a particular glibc version. For x86-64 Linux, download and install with:
 
 ```sh
-VERSION=v0.2.2
+VERSION=v0.2.3
 TARGET=x86_64-unknown-linux-musl
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz.sha256"
@@ -60,7 +60,7 @@ TARGET=aarch64-unknown-linux-musl
 Each archive has one top-level directory with a flat layout:
 
 ```text
-relaydx-v0.2.2-x86_64-unknown-linux-musl/
+relaydx-v0.2.3-x86_64-unknown-linux-musl/
 ├── relaydx
 ├── relaydx.service
 ├── relaydx.default
@@ -93,7 +93,7 @@ sudo relaydx-update
 Install a specific release:
 
 ```sh
-sudo relaydx-update v0.2.2
+sudo relaydx-update v0.2.3
 ```
 
 If GitHub is slow or blocked, use a download mirror that prefixes GitHub URLs,
@@ -101,7 +101,7 @@ such as `https://ghfast.top`:
 
 ```sh
 sudo relaydx-update --mirror https://ghfast.top
-sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.2
+sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.3
 ```
 
 The same variable can be stored in `/etc/default/relaydx`:
@@ -513,14 +513,41 @@ endpoint on point-to-point peer links) are installed with `noprefixroute`
 (`IFA_F_NOPREFIXROUTE`) and `IFA_PROTO` `169` without forcing `nodad`, so
 downstream DAD still detects address conflicts, pre-existing administrator
 addresses on `-d` are never overwritten or deleted on shutdown, and stale
-mirrored prefixes left behind by `SIGKILL` are reconciled on restart. On-link
-probe routes (`proto 169`, `metric 2048`, carrying monotonic `RTA_EXPIRES`
-deadlines for dynamic addresses) are kept in policy routing table `16900` behind
-`ip -6 rule pref 32765 fwmark 0x524458 oif <downstream> lookup 16900 proto 169`.
-The NDP socket uses this mark so its probes reach on-link peers even when the
-main table has a downstream default gateway. Unmarked traffic skips the rule, avoiding
-`RT_TABLE_MAIN` pollution, upstream route hijacking, foreign route deletion on
-stop, or stale routes after `SIGKILL`.
+mirrored prefixes, learned `proto 169` `/128` host routes, probe routes, and
+`proto 169` FIB rules left behind by `SIGKILL` are reconciled on restart
+(including when restarting with `--ndp6 off`, `-4` only, or swapped `-u`/`-d`
+interfaces). On-link probe routes (`proto 169`, `metric 2048`,
+carrying monotonic `RTA_EXPIRES` deadlines for dynamic addresses) are kept in
+policy routing table `16900` (`16901` for `--ndp-external6` interfaces) behind
+`ip -6 rule pref 32765 fwmark 0x524458 oif <downstream> lookup 16900|16901 proto 169`
+so marked NDP probes reach on-link peers even when `RT_TABLE_MAIN` has a
+downstream default gateway, without polluting `RT_TABLE_MAIN` or hijacking
+upstream routes.
+
+To eliminate cold-reboot wait windows when an upstream router still caches
+`-u`'s MAC and forwards unicast packets without sending NS, `relaydx`
+combines three automatic mechanisms on non-external `-d` interfaces:
+
+1. **Inbound first-packet self-healing** (when route learning is enabled):
+   per-prefix rules `from all to <prefix>/<plen> iif <upstream> lookup main suppress_prefixlength <plen> proto 169`
+   followed immediately by `from all to <prefix>/<plen> iif <upstream> lookup 16900 proto 169`
+   (ordered longest-prefix-first in preferences `32510..32763`, installed
+   atomically as an ACK-verified pair) preserve every more-specific route in
+   `main` — learned `/128` hosts, delegated `IA_PD` subnets, carved local
+   bridge/tunnel subnets, and more-specific RFC 4191 `unreachable` null routes
+   — while steering unlearned inbound traffic for mirrored prefixes into kernel
+   NDP resolution on `-d` (zero first-packet loss on single-`-d` topologies
+   without a covering reject route such as a shorter `unreachable` / `prohibit`
+   / `blackhole` match in `main`, which terminates Linux FIB rule evaluation;
+   with multi-`-d` fan-out and without echoing probes back to `-u`).
+2. **Downstream `fe80::/64` IID pre-warming**: active downstream link-local
+   neighbor Interface Identifiers synthesize `prefix64 | iid` probes whenever a
+   `/64` prefix is mirrored, pre-building `/128` routes before return traffic
+   arrives.
+3. **Throttled downstream `NUD_STALE` keepalive**: learned neighbors on
+   non-external `-d` interfaces are probed at most once every 10 seconds (below
+   the 15 s RFC 4861 minimum `ReachableTime`) when entering `NUD_STALE`,
+   preventing idle `/128` route eviction while quickly retiring offline hosts.
 
 #### `--dns6 ADDR|local`
 
@@ -604,13 +631,15 @@ Static NDP prefix-to-interface binding. Repeatable. Enables `--ndp6 relay`.
 #### `--ndp-external6 IFACE`
 
 Mark downstream `-d IFACE` as external for NDP: `relaydx` answers Duplicate
-Address Detection (DAD) and traffic to the router itself, but does not proxy
-Neighbor Solicitations for other hosts on `IFACE`. Repeatable.
+Address Detection (DAD) and traffic to the router itself (isolating marked DAD
+probe routes in policy table `16901`), but does not proxy Neighbor
+Solicitations, inbound `table 16900` discovery, `fe80::` IID pre-warming, or
+`NUD_STALE` keepalives for other hosts on `IFACE`. Repeatable.
 
 #### `--no-ndp-route6`
 
 Keep NDP proxy active without installing learned `/128` neighbor routes into
-the local kernel routing table.
+the local kernel routing table or upstream `iif` discovery rules (`32510..32763`).
 
 ### Process options
 

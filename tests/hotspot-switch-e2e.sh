@@ -879,4 +879,1338 @@ assert_output_lacks "2001:db8:39:" R ip -6 addr show dev rdx1 scope global
 assert_output_has "2001:db8:38::1/64" R ip -6 addr show dev rdx1 scope global
 
 echo "[PASS] 9. Admin downstream address ownership, runtime takeover/restore, SIGKILL purge & monotonic expiry verified"
+
+# ------ 10. Cold-reboot 3-layer NDP self-healing (IID prewarm, iif 16900, STALE)
+U ip -6 addr flush dev up0 scope global
+U ip -6 addr flush dev lo scope global
+R ip -6 addr flush dev rdx0 scope global
+R ip -6 addr flush dev rdx1 scope global
+R ip -6 addr flush dev rdx2 scope global
+D ip -6 addr flush dev down0 scope global
+D ip -6 addr flush dev lo scope global
+D2 ip -6 addr flush dev down1 scope global
+U ip -6 neigh flush dev up0
+R ip -6 neigh flush dev rdx0
+R ip -6 neigh flush dev rdx1
+R ip -6 neigh flush dev rdx2
+D ip -6 neigh flush dev down0
+D2 ip -6 neigh flush dev down1
+R ip -6 route del default dev rdx0 2>/dev/null || true
+
+out_ll1="$(R ip -6 -o addr show dev rdx1 scope link)"
+rdx1_ll=$(awk '!found { split($4, a, "/"); print a[1]; found=1 }' <<<"$out_ll1")
+out_ll2="$(R ip -6 -o addr show dev rdx2 scope link)"
+rdx2_ll=$(awk '!found { split($4, a, "/"); print a[1]; found=1 }' <<<"$out_ll2")
+rdx0_mac=$(R cat /sys/class/net/rdx0/address)
+down0_mac=$(D cat /sys/class/net/down0/address)
+
+# 10a) Layer 2: pre-existing fe80:: neighbor IID on rdx1 must auto-synthesize
+#      and pre-warm the /128 GUA route at cold startup with zero traffic (even
+#      when rdx1 runs real downstream DAD without nodad)
+R sysctl -wq net.ipv6.conf.rdx0.accept_dad=1
+R sysctl -wq net.ipv6.conf.rdx1.accept_dad=1
+U ip -6 addr add fe80::a100/64 dev up0 nodad 2>/dev/null || true
+U ip -6 addr add 2001:db8:a100::1/64 dev up0 nodad
+R ip -6 addr add 2001:db8:a100::10/64 dev rdx0 noprefixroute
+rdx0_a100_ready() {
+    local out
+    out="$(R ip -6 addr show dev rdx0 scope global)"
+    awk '/2001:db8:a100::10\/64/ && !/tentative/ { found=1 } END { exit !found }' <<<"$out"
+}
+wait_for 5 rdx0_a100_ready
+R ip -6 route replace 2001:db8:a100::/64 dev rdx0 proto ra metric 600
+R ip -6 route replace default via fe80::a100 dev rdx0 proto ra metric 600
+
+D ip -6 addr add fe80::20c:29ff:fefa:76cb/64 dev down0 nodad 2>/dev/null || true
+D ip -6 addr add 2001:db8:a100:0:20c:29ff:fefa:76cb/64 dev down0 nodad
+D ip -6 route replace default via "$rdx1_ll" dev down0
+
+R ip -6 neigh flush dev rdx1
+R ip -6 route del 2001:db8:a100:0:20c:29ff:fefa:76cb/128 dev rdx1 2>/dev/null || true
+R ip -6 neigh replace fe80::20c:29ff:fefa:76cb lladdr "$down0_mac" nud stale dev rdx1
+
+LOG14="$WORK/relay14.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG14" 2>&1 &
+p=$!
+relay14_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG14" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay14_active 1
+
+rdx1_learned_eui64() {
+    output_has "2001:db8:a100:0:20c:29ff:fefa:76cb dev rdx1" \
+        R ip -6 route show 2001:db8:a100:0:20c:29ff:fefa:76cb/128
+}
+wait_for 3 rdx1_learned_eui64
+assert_output_has "to 2001:db8:a100::/64 iif rdx0 lookup main suppress_prefixlength 64 proto 169" R ip -6 rule show
+assert_output_has "to 2001:db8:a100::/64 iif rdx0 lookup 16900 proto 169" R ip -6 rule show
+assert_output_lacks "2001:db8:a100:0:20c:29ff:fefa:76cb" R ip -6 neigh show dev rdx0
+
+# 10b) Layer 1: upstream router still caches rdx0 MAC (sends unicast packets
+#      directly without NS) while downstream uses a random non-EUI-64 privacy
+#      GUA AND RT_TABLE_MAIN also has carved /64 subnets inside upstream's /60
+#      (delegated via-gw /64 on rdx1, on-link /64 on a 3rd interface br_other,
+#      and RFC 4191 unreachable /64): first packet must self-heal with 0% loss
+#      while leaving all carved > /60 routes in RT_TABLE_MAIN un-hijacked
+U ip -6 addr add 2001:db8:a200::1/60 dev up0 nodad
+R ip -6 addr add 2001:db8:a200::10/60 dev rdx0 noprefixroute nodad
+R ip -6 route replace 2001:db8:a200::/60 dev rdx0 proto ra metric 600
+rdx1_has_a200_route() {
+    output_has "2001:db8:a200::/60.*metric 2048" R ip -6 route show table 16900 dev rdx1
+}
+wait_for 3 rdx1_has_a200_route
+assert_output_has "to 2001:db8:a200::/60 iif rdx0 lookup main suppress_prefixlength 60 proto 169" R ip -6 rule show
+assert_output_has "to 2001:db8:a200::/60 iif rdx0 lookup 16900 proto 169" R ip -6 rule show
+
+D sysctl -wq net.ipv6.conf.all.forwarding=1
+D ip -6 addr add 2001:db8:a200::cafe:9876/64 dev down0 nodad
+D ip -6 addr add 2001:db8:a200:4::55/128 dev lo nodad
+R ip -6 route replace 2001:db8:a200:4::/64 via fe80::20c:29ff:fefa:76cb dev rdx1
+R ip link add br_other type dummy
+R ip link set br_other up
+R ip -6 addr add 2001:db8:a200:8::1/64 dev br_other nodad
+R ip -6 route replace unreachable 2001:db8:a200:f::/64
+
+assert_output_has "dev br_other" R ip -6 route get 2001:db8:a200:8::99 from 2001:db8:a200::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get 2001:db8:a200:8::99 from 2001:db8:a200::1 iif rdx0
+if R ip -6 route get 2001:db8:a200:f::1 from 2001:db8:a200::1 iif rdx0 >/dev/null 2>&1; then
+    fail "expected unreachable 2001:db8:a200:f::/64 to reject iif rdx0 lookup instead of matching table 16900"
+fi
+
+R ip -6 route del 2001:db8:a200::cafe:9876/128 dev rdx1 2>/dev/null || true
+R ip -6 neigh del 2001:db8:a200::cafe:9876 dev rdx1 2>/dev/null || true
+assert_output_lacks "2001:db8:a200::cafe:9876" R ip -6 route show 2001:db8:a200::cafe:9876/128
+
+U ip -6 neigh replace 2001:db8:a200::cafe:9876 lladdr "$rdx0_mac" nud permanent dev up0
+U ip -6 neigh replace 2001:db8:a200:4::55 lladdr "$rdx0_mac" nud permanent dev up0
+
+U ping -6 -c 1 -W 3 2001:db8:a200::cafe:9876 >/dev/null
+rdx1_learned_priv() {
+    output_has "2001:db8:a200::cafe:9876 dev rdx1" \
+        R ip -6 route show 2001:db8:a200::cafe:9876/128
+}
+wait_for 2 rdx1_learned_priv
+assert_output_lacks "2001:db8:a200::cafe:9876" R ip -6 neigh show dev rdx0
+
+U ping -6 -c 1 -W 3 2001:db8:a200:4::55 >/dev/null
+R ip -6 route del 2001:db8:a200:4::/64 via fe80::20c:29ff:fefa:76cb dev rdx1
+R ip -6 route del unreachable 2001:db8:a200:f::/64
+R ip link del br_other
+
+# 10c) Layer 3: downstream NUD_STALE neighbor must be probed out of STALE to
+#      preserve its /128 route, while upstream NUD_STALE neighbors on rdx0 are
+#      never probed by relaydx
+R ip -6 neigh replace 2001:db8:a200::dead lladdr 02:00:00:00:aa:bb nud stale dev rdx0
+R ip -6 neigh replace 2001:db8:a200::cafe:9876 lladdr "$down0_mac" nud stale dev rdx1
+rdx1_priv_probed() {
+    local out
+    out="$(R ip -6 neigh show to 2001:db8:a200::cafe:9876 dev rdx1)"
+    awk '/2001:db8:a200::cafe:9876/ && ($0 ~ /REACHABLE/ || $0 ~ /DELAY/ || $0 ~ /PROBE/) { found=1 } END { exit !found }' <<<"$out"
+}
+wait_for 3 rdx1_priv_probed
+assert_output_has "2001:db8:a200::cafe:9876 dev rdx1" R ip -6 route show 2001:db8:a200::cafe:9876/128
+assert_output_has "2001:db8:a200::dead.*STALE" R ip -6 neigh show to 2001:db8:a200::dead dev rdx0
+
+kill -TERM "$p"
+wait "$p"
+p=""
+assert_output_lacks "proto 169" R ip -6 rule show
+assert_output_lacks "proto 169" R ip -6 route show table 16900
+
+# 10d) Multi-downstream (-d rdx1 -d rdx2) unicast fan-out to second leg,
+#      --ndp-external6 table 16901 isolation, and detached proto 169 rule purge
+D2 ip -6 addr add 2001:db8:a200::babe:4321/64 dev down1 nodad
+D2 ip -6 route replace default via "$rdx2_ll" dev down1
+U ip -6 neigh replace 2001:db8:a200::babe:4321 lladdr "$rdx0_mac" nud permanent dev up0
+
+LOG15="$WORK/relay15.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 -d rdx2 --no-sysctl \
+    >"$LOG15" 2>&1 &
+p=$!
+relay15_active() {
+    [ "$(grep -c "Relay active on 3 interfaces" "$LOG15" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay15_active 1
+
+U ping -6 -c 2 -W 3 2001:db8:a200::babe:4321 >/dev/null
+rdx2_learned_priv() {
+    output_has "2001:db8:a200::babe:4321 dev rdx2" \
+        R ip -6 route show 2001:db8:a200::babe:4321/128
+}
+wait_for 2 rdx2_learned_priv
+
+# Unallocated target across 2 non-external -d interfaces MUST actually reach
+# NUD_FAILED on BOTH downstream interfaces and MUST NOT trigger a post-NUD_FAILED
+# ping-pong NDP storm or self-proxy NA
+U ip -6 neigh replace 2001:db8:a200::dead:beef lladdr "$rdx0_mac" nud permanent dev up0
+U ping -6 -c 1 -W 1 2001:db8:a200::dead:beef >/dev/null 2>&1 || true
+dead_beef_both_failed() {
+    output_has "2001:db8:a200::dead:beef.*FAILED" \
+        R ip -6 neigh show to 2001:db8:a200::dead:beef dev rdx1 &&
+    output_has "2001:db8:a200::dead:beef.*FAILED" \
+        R ip -6 neigh show to 2001:db8:a200::dead:beef dev rdx2
+}
+wait_for 6 dead_beef_both_failed
+ns_cnt_after_fail=$(grep -c "Got a NS for 2001:db8:a200::dead:beef" "$LOG15" || true)
+[ "$ns_cnt_after_fail" -ge 2 ] || \
+    fail "expected >= 2 NS probes for 2001:db8:a200::dead:beef before NUD_FAILED, got $ns_cnt_after_fail"
+sleep 1.5
+dead_beef_both_failed || \
+    fail "2001:db8:a200::dead:beef left NUD_FAILED after multi-downstream failure"
+ns_cnt_later=$(grep -c "Got a NS for 2001:db8:a200::dead:beef" "$LOG15" || true)
+[ "$ns_cnt_later" -eq "$ns_cnt_after_fail" ] || \
+    fail "NUD_FAILED multi-downstream NDP storm detected: NS count grew from $ns_cnt_after_fail to $ns_cnt_later"
+assert_not grep -q "2001:db8:a200::babe:4321 is on rdx2" "$LOG15"
+
+kill -TERM "$p"
+wait "$p"
+p=""
+
+R ip link add ghost_u type dummy
+R ip -6 rule add pref 32636 to 2001:db8:dead::/64 iif ghost_u lookup main suppress_prefixlength 64 protocol 169
+R ip link del ghost_u
+R ip -6 rule add pref 32763 iif rdx0 lookup main suppress_prefixlength 64 protocol boot
+
+LOG16="$WORK/relay16.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 -d rdx2 \
+    --ndp-external6 rdx2 --no-ndp-route6 --no-sysctl >"$LOG16" 2>&1 &
+p=$!
+relay16_active() {
+    [ "$(grep -c "Relay active on 3 interfaces" "$LOG16" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay16_active 1
+
+assert_output_lacks "ghost_u" R ip -6 rule show
+assert_output_has "32763:.*iif rdx0 lookup main suppress_prefixlength 64 proto boot" R ip -6 rule show
+assert_output_lacks "32764:.*proto 169" R ip -6 rule show
+assert_output_lacks "iif rdx0 lookup 16900" R ip -6 rule show
+assert_output_has "oif rdx1 lookup 16900 proto 169" R ip -6 rule show
+assert_output_has "oif rdx2 lookup 16901 proto 169" R ip -6 rule show
+assert_output_lacks "dev rdx2" R ip -6 route show table 16900
+assert_output_has "2001:db8:a200::/60.*proto 169" R ip -6 route show table 16901 dev rdx2
+
+kill -TERM "$p"
+wait "$p"
+p=""
+R ip -6 rule del pref 32763 iif rdx0 lookup main suppress_prefixlength 64 protocol boot
+assert_output_lacks "proto 169" R ip -6 rule show
+assert_output_lacks "proto 169" R ip -6 route show table 16900
+assert_output_lacks "proto 169" R ip -6 route show table 16901
+
+# 10e) SIGKILL followed by restarting with NDP disabled (--ndp6 off, as well as
+#      IPv4-only -4) MUST purge leftover proto 169 ingress/oif rules, table
+#      16900/16901 routes, mirrored downstream addresses, AND learned /128 host
+#      routes in RT_TABLE_MAIN (while preserving admin static /128 routes)
+R ip -6 addr flush dev rdx0 scope global
+R ip -6 addr flush dev rdx1 scope global
+R ip -6 addr flush dev rdx2 scope global
+U ip -6 addr flush dev up0 scope global
+D ip -6 addr flush dev down0 scope global
+U ip -6 neigh flush dev up0
+R ip -6 neigh flush dev rdx0
+R ip -6 neigh flush dev rdx1
+
+U ip -6 addr add 2001:db8:a400::1/64 dev up0 nodad
+R ip -6 addr add 2001:db8:a400::10/64 dev rdx0 noprefixroute nodad
+R ip -6 route replace 2001:db8:a400::/64 dev rdx0 proto ra metric 600
+D ip -6 addr add 2001:db8:a400::cafe/64 dev down0 nodad
+D ip -6 route replace default via "$rdx1_ll" dev down0
+U ip -6 neigh replace 2001:db8:a400::cafe lladdr "$rdx0_mac" nud permanent dev up0
+R ip -6 route replace 2001:db8:a400::beef/128 dev rdx1
+
+LOG17="$WORK/relay17.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG17" 2>&1 &
+p=$!
+relay17_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG17" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay17_active 1
+assert_output_has "to 2001:db8:a400::/64 iif rdx0 lookup 16900 proto 169" R ip -6 rule show
+assert_output_has "2001:db8:a400::10/64" R ip -6 addr show dev rdx1 scope global
+U ping -6 -c 1 -W 3 2001:db8:a400::cafe >/dev/null
+a400_cafe_learned() {
+    output_has "2001:db8:a400::cafe dev rdx1" R ip -6 route show 2001:db8:a400::cafe/128
+}
+wait_for 2 a400_cafe_learned
+
+kill -KILL "$p"
+wait "$p" 2>/dev/null || true
+p=""
+
+LOG18="$WORK/relay18.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 --ndp6 off -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG18" 2>&1 &
+p=$!
+relay18_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG18" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay18_active 1
+assert_output_lacks "proto 169" R ip -6 rule show
+assert_output_lacks "proto 169" R ip -6 route show table 16900
+assert_output_lacks "2001:db8:a400::10" R ip -6 addr show dev rdx1 scope global
+assert_output_lacks "2001:db8:a400::cafe" R ip -6 route show 2001:db8:a400::cafe/128
+assert_output_has "2001:db8:a400::beef dev rdx1" R ip -6 route show 2001:db8:a400::beef/128
+assert_output_lacks "dev rdx1" R ip -6 route get 2001:db8:a400::cafe from 2001:db8:a400::1 iif rdx0
+assert_output_has "dev rdx0" R ip -6 route get 2001:db8:a400::cafe from 2001:db8:a400::1 iif rdx0
+kill -TERM "$p"
+wait "$p"
+p=""
+R ip -6 route del 2001:db8:a400::beef/128 dev rdx1
+
+# Also verify SIGKILL -> IPv4-only (-4) restart purges learned /128 & proto 169 state
+R ip -6 neigh del 2001:db8:a400::cafe dev rdx1 2>/dev/null || true
+LOG18B="$WORK/relay18b.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG18B" 2>&1 &
+p=$!
+relay18b_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG18B" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay18b_active 1
+U ping -6 -c 1 -W 3 2001:db8:a400::cafe >/dev/null
+wait_for 2 a400_cafe_learned
+kill -KILL "$p"
+wait "$p" 2>/dev/null || true
+p=""
+
+R ip -4 addr replace 192.0.2.10/24 dev rdx0
+LOG18C="$WORK/relay18c.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -4 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG18C" 2>&1 &
+p=$!
+relay18c_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG18C" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay18c_active 1
+assert_output_lacks "proto 169" R ip -6 rule show
+assert_output_lacks "proto 169" R ip -6 route show table 16900
+assert_output_lacks "2001:db8:a400::10" R ip -6 addr show dev rdx1 scope global
+assert_output_lacks "2001:db8:a400::cafe" R ip -6 route show 2001:db8:a400::cafe/128
+assert_output_has "dev rdx0" R ip -6 route get 2001:db8:a400::cafe from 2001:db8:a400::1 iif rdx0
+kill -TERM "$p"
+wait "$p"
+p=""
+
+# 10f) Pair-rule EEXIST equivalence check & rollback protection:
+#      - A non-equivalent rule triggering -EEXIST (such as a source-scoped
+#        `from 2001:db8:feed::/64 ... proto 169` rule at 32636 or 32637) MUST NOT
+#        be mistaken for relaydx's `from all` rule (leaving 32637 bypassing
+#        RT_TABLE_MAIN /128 routes for sources outside 2001:db8:feed::/64) and
+#        MUST NOT be wildcard-deleted during rollback or shutdown;
+#      - An exact-equivalent `from all ... proto 169` half MUST still be adopted
+#        and completed (and re-healed if 32636 is later deleted externally).
+R ip -6 addr flush dev rdx0 scope global
+R ip -6 addr flush dev rdx1 scope global
+R ip link add alt0 type dummy
+R ip link set alt0 up
+R ip -6 route replace 2001:db8:a500::999/128 dev alt0
+
+# 10f-0) Startup/shutdown reconciliation MUST only remove rules carrying the
+#        exact table/pref/selector signature relaydx generates. Foreign proto 169
+#        rules (wrong table, wrong pref for the prefix length, mismatched
+#        suppress_prefixlength, wrong slave table/pref) MUST survive.
+foreign_rules_present() {
+    output_has "20000:.*to 2001:db8:a700::/64 iif rdx0 lookup 200 proto 169" R ip -6 rule show \
+        || return 1
+    output_has "32636:.*to 2001:db8:a700::/64 iif rdx0 lookup 200 proto 169" R ip -6 rule show \
+        || return 1
+    output_has "32636:.*to 2001:db8:a700::/64 iif rdx0 lookup main suppress_prefixlength 48 proto 169" R ip -6 rule show \
+        || return 1
+    output_has "32637:.*to 2001:db8:a700::/48 iif rdx0 lookup 16900 proto 169" R ip -6 rule show \
+        || return 1
+    output_has "32765:.*fwmark 0x524458 oif rdx1 lookup 200 proto 169" R ip -6 rule show \
+        || return 1
+    output_has "32000:.*fwmark 0x524458 oif rdx1 lookup 16900 proto 169" R ip -6 rule show
+}
+R ip -6 rule add pref 20000 to 2001:db8:a700::/64 iif rdx0 lookup 200 protocol 169
+R ip -6 rule add pref 32636 to 2001:db8:a700::/64 iif rdx0 lookup 200 protocol 169
+R ip -6 rule add pref 32636 to 2001:db8:a700::/64 iif rdx0 lookup main suppress_prefixlength 48 protocol 169
+R ip -6 rule add pref 32637 to 2001:db8:a700::/48 iif rdx0 lookup 16900 protocol 169
+R ip -6 rule add pref 32765 fwmark 0x524458 oif rdx1 lookup 200 protocol 169
+R ip -6 rule add pref 32000 fwmark 0x524458 oif rdx1 lookup 16900 protocol 169
+foreign_rules_present || fail "10f-0 setup: foreign proto 169 rules not installed"
+
+LOG19="$WORK/relay19.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19" 2>&1 &
+p=$!
+relay19_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay19_active 1
+foreign_rules_present || fail "10f-0: startup reconciliation deleted foreign proto 169 rules"
+
+# 10f-1) Narrow source-scoped proto 169 rule at 32636 MUST NOT trick relaydx
+#        into installing an unconditional 32637 lookup 16900 rule
+R ip -6 rule add pref 32636 from 2001:db8:feed::/64 to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 protocol 169
+R ip -6 addr add 2001:db8:a500::10/64 dev rdx0 noprefixroute nodad
+rdx1_has_a500() {
+    output_has "2001:db8:a500::10/64" R ip -6 addr show dev rdx1 scope global
+}
+wait_for 3 rdx1_has_a500
+sleep 0.3
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:feed::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get 2001:db8:a500::999 from 2001:db8:feed::1 iif rdx0
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_lacks "32637:.*2001:db8:a500::/64" R ip -6 rule show
+assert_output_has "32636:.*from 2001:db8:feed::/64 to 2001:db8:a500::/64" R ip -6 rule show
+
+# 10f-2) Narrow source-scoped proto 169 rule at 32637 MUST reject adoption,
+#        roll back transient 32636, preserve the narrow 32637 rule, and keep
+#        sources outside 2001:db8:feed::/64 routing via alt0
+R ip -6 rule add pref 32637 from 2001:db8:feed::/64 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 rule del pref 32636 from 2001:db8:feed::/64 to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 protocol 169
+R ip -6 addr change 2001:db8:a500::10/64 dev rdx0 noprefixroute valid_lft 3500 preferred_lft 1750
+sleep 0.3
+assert_output_lacks "32636:.*2001:db8:a500::/64" R ip -6 rule show
+assert_output_has "32637:.*from 2001:db8:feed::/64 to 2001:db8:a500::/64" R ip -6 rule show
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+
+# 10f-3) Exact-equivalent `from all` proto 169 rule at 32637 MUST be adopted and
+#        completed with `from all` 32636, protecting alt0 for all sources
+rdx1_lacks_a500() {
+    ! rdx1_has_a500
+}
+R ip -6 addr del 2001:db8:a500::10/64 dev rdx0
+wait_for 3 rdx1_lacks_a500
+R ip -6 rule del pref 32637 from 2001:db8:feed::/64 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 rule add pref 32637 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 addr add 2001:db8:a500::10/64 dev rdx0 noprefixroute valid_lft 3550 preferred_lft 1775 nodad
+a500_pair_installed() {
+    output_has "32636:.*from all to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 proto 169" R ip -6 rule show &&
+    output_has "32637:.*from all to 2001:db8:a500::/64 iif rdx0 lookup 16900 proto 169" R ip -6 rule show
+}
+wait_for 3 a500_pair_installed
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:feed::1 iif rdx0
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_has "dev rdx1 table 16900" R ip -6 route get 2001:db8:a500::cafe from 2001:db8:a500::1 iif rdx0
+
+# Externally deleting 32636 and refreshing rdx0 lifetime (0 reloads) must heal 32636
+R ip -6 rule del pref 32636 to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 protocol 169
+R ip -6 addr change 2001:db8:a500::10/64 dev rdx0 noprefixroute valid_lft 3560 preferred_lft 1780
+wait_for 3 a500_pair_installed
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+
+# 10f-4) Coexisting same-priority rules at 32637 (added either after or before
+#        relaydx's prefix):
+#        - Lifetime refresh MUST keep unmarked traffic hitting alt0 before and
+#          after refresh;
+#        - Prefix withdrawal and shutdown MUST NOT reorder coexisting rules at
+#          pref 32637 (mark 0x1 traffic must continue hitting alt1 via table
+#          16900 ahead of table 200's alt2).
+R ip link add alt1 type dummy
+R ip link set alt1 up
+R ip link add alt2 type dummy
+R ip link set alt2 up
+R ip -6 route replace 2001:db8:a500::777/128 dev alt1 table 16900 proto static
+R ip -6 route replace 2001:db8:a500::777/128 dev alt2 table 200 proto static
+
+# 10f-4a) Coexisting rules added AFTER relaydx's pair:
+R ip -6 rule add pref 32637 fwmark 0x1 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 rule add pref 32637 fwmark 0x1 to 2001:db8:a500::/64 iif rdx0 lookup 200 protocol 169
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_has "dev alt1" R ip -6 route get 2001:db8:a500::777 mark 0x1 from 2001:db8:a500::1 iif rdx0
+R ip -6 addr change 2001:db8:a500::10/64 dev rdx0 noprefixroute valid_lft 3580 preferred_lft 1790
+sleep 0.3
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_has "dev alt1" R ip -6 route get 2001:db8:a500::777 mark 0x1 from 2001:db8:a500::1 iif rdx0
+assert_output_has "dev rdx1 table 16900" R ip -6 route get 2001:db8:a500::cafe from 2001:db8:a500::1 iif rdx0
+
+# Withdraw prefix: coexisting 32637 rules must stay in original order (alt1 before alt2)
+R ip -6 addr del 2001:db8:a500::10/64 dev rdx0
+wait_for 3 rdx1_lacks_a500
+sleep 0.2
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_has "dev alt1" R ip -6 route get 2001:db8:a500::777 mark 0x1 from 2001:db8:a500::1 iif rdx0
+
+# 10f-4b) Coexisting rules ALREADY present at 32637 BEFORE prefix is added,
+#         refreshed, and withdrawn: unmarked traffic must hit alt0 before/after
+#         refresh, and withdrawing the prefix MUST NOT reorder alt1 behind alt2.
+R ip -6 addr add 2001:db8:a500::10/64 dev rdx0 noprefixroute nodad
+wait_for 3 rdx1_has_a500
+sleep 0.3
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_has "dev alt1" R ip -6 route get 2001:db8:a500::777 mark 0x1 from 2001:db8:a500::1 iif rdx0
+R ip -6 addr change 2001:db8:a500::10/64 dev rdx0 noprefixroute valid_lft 3600 preferred_lft 1800
+sleep 0.3
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_has "dev alt1" R ip -6 route get 2001:db8:a500::777 mark 0x1 from 2001:db8:a500::1 iif rdx0
+
+R ip -6 addr del 2001:db8:a500::10/64 dev rdx0
+wait_for 3 rdx1_lacks_a500
+sleep 0.2
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_has "dev alt1" R ip -6 route get 2001:db8:a500::777 mark 0x1 from 2001:db8:a500::1 iif rdx0
+
+# 10f-5) A preceding same-pref conflict (fwmark rules at 32637) followed by an
+#        external UNCONDITIONAL `lookup 16900` rule at 32637: adding the
+#        prefix MUST still install the 32636 main-table protection (the
+#        conflict only forbids deleting/reordering, it does not mean the
+#        unconditional rule is absent). Unmarked traffic MUST hit alt0 before
+#        the prefix, after it, after a refresh, after withdrawal and after
+#        SIGTERM.
+R ip -6 rule add pref 32637 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+R ip -6 addr add 2001:db8:a500::10/64 dev rdx0 noprefixroute nodad
+wait_for 3 rdx1_has_a500
+sleep 0.3
+assert_output_has "32636:.*from all to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 proto 169" R ip -6 rule show
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_has "dev alt1" R ip -6 route get 2001:db8:a500::777 mark 0x1 from 2001:db8:a500::1 iif rdx0
+R ip -6 addr change 2001:db8:a500::10/64 dev rdx0 noprefixroute valid_lft 3620 preferred_lft 1810
+sleep 0.3
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+R ip -6 addr del 2001:db8:a500::10/64 dev rdx0
+wait_for 3 rdx1_lacks_a500
+sleep 0.2
+assert_output_has "32636:.*from all to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 proto 169" R ip -6 rule show
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_has "dev alt1" R ip -6 route get 2001:db8:a500::777 mark 0x1 from 2001:db8:a500::1 iif rdx0
+[ "$(grep -c "Relay active on 2 interfaces" "$LOG19" || true)" -eq 1 ] || \
+    fail "unexpected daemon reload during 10f lifetime refresh"
+
+kill -TERM "$p"
+wait "$p"
+p=""
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+assert_output_has "dev alt1" R ip -6 route get 2001:db8:a500::777 mark 0x1 from 2001:db8:a500::1 iif rdx0
+# Protection MUST survive SIGTERM while the external unconditional rule remains
+assert_output_has "32636:.*from all to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 proto 169" R ip -6 rule show
+foreign_rules_present || fail "10f-0: shutdown deleted foreign proto 169 rules"
+R ip -6 rule del pref 20000 to 2001:db8:a700::/64 iif rdx0 lookup 200 protocol 169
+R ip -6 rule del pref 32636 to 2001:db8:a700::/64 iif rdx0 lookup 200 protocol 169
+R ip -6 rule del pref 32636 to 2001:db8:a700::/64 iif rdx0 lookup main suppress_prefixlength 48 protocol 169
+R ip -6 rule del pref 32637 to 2001:db8:a700::/48 iif rdx0 lookup 16900 protocol 169
+R ip -6 rule del pref 32765 fwmark 0x524458 oif rdx1 lookup 200 protocol 169
+R ip -6 rule del pref 32000 fwmark 0x524458 oif rdx1 lookup 16900 protocol 169
+R ip -6 rule del pref 32637 fwmark 0x1 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 rule del pref 32637 fwmark 0x1 to 2001:db8:a500::/64 iif rdx0 lookup 200 protocol 169
+# fwmark rules are gone, so this wildcard delete can only hit the unconditional one
+R ip -6 rule del pref 32637 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 rule del pref 32636 to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 protocol 169
+
+# 10f-6) Standalone 32636 protection rule installed due to a preceding 32637
+#        conflict MUST be tracked separately from 32637 ownership: once both the
+#        external unconditional 32637 rule and the mirrored prefix are removed
+#        (in either order), relaydx MUST clean up its self-created 32636 rule so
+#        admin policy rules between 32636 and 32766 (e.g. pref 32700 -> table
+#        200 -> alt2) are not overridden by RT_TABLE_MAIN (/128 -> alt0) after
+#        withdrawal or SIGTERM; conversely, an admin-preinstalled 32636 MUST NOT
+#        be deleted.
+R ip -6 route replace 2001:db8:a500::999/128 dev alt2 table 200 proto static
+R ip -6 rule add pref 32700 to 2001:db8:a500::/64 iif rdx0 lookup 200 protocol static
+assert_output_has "dev alt2" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+
+LOG19B="$WORK/relay19b.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19B" 2>&1 &
+p=$!
+relay19b_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19B" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay19b_active 1
+
+# Order A: remove external 32637 conflict + unconditional rule FIRST, then withdraw prefix
+R ip -6 rule add pref 32637 fwmark 0x1 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 rule add pref 32637 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 addr add 2001:db8:a500::10/64 dev rdx0 noprefixroute nodad
+wait_for 3 rdx1_has_a500
+sleep 0.3
+assert_output_has "32636:.*from all to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 proto 169" R ip -6 rule show
+assert_output_has "dev alt0" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+R ip -6 rule del pref 32637 fwmark 0x1 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 rule del pref 32637 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 addr del 2001:db8:a500::10/64 dev rdx0
+wait_for 3 rdx1_lacks_a500
+sleep 0.2
+assert_output_lacks "32636:.*2001:db8:a500::/64" R ip -6 rule show
+assert_output_has "dev alt2" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+
+# Order B: withdraw prefix FIRST (while external 32637 remains), then remove
+# external 32637 rules, then send SIGTERM -> self-created 32636 MUST be cleaned up
+R ip -6 rule add pref 32637 fwmark 0x1 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 rule add pref 32637 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 addr add 2001:db8:a500::10/64 dev rdx0 noprefixroute nodad
+wait_for 3 rdx1_has_a500
+sleep 0.3
+assert_output_has "32636:.*from all to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 proto 169" R ip -6 rule show
+R ip -6 addr del 2001:db8:a500::10/64 dev rdx0
+wait_for 3 rdx1_lacks_a500
+sleep 0.2
+assert_output_has "32636:.*from all to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 proto 169" R ip -6 rule show
+R ip -6 rule del pref 32637 fwmark 0x1 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 rule del pref 32637 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+kill -TERM "$p"
+wait "$p"
+p=""
+assert_output_lacks "32636:.*2001:db8:a500::/64" R ip -6 rule show
+assert_output_has "dev alt2" R ip -6 route get 2001:db8:a500::999 from 2001:db8:a500::1 iif rdx0
+
+# Order C: admin-preinstalled 32636 alongside conflicting 32637 MUST NOT be
+# claimed as self-created when relaydx did not create 32636
+LOG19C="$WORK/relay19c.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19C" 2>&1 &
+p=$!
+relay19c_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19C" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay19c_active 1
+R ip -6 rule add pref 32636 to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 protocol 169
+R ip -6 rule add pref 32637 fwmark 0x1 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 rule add pref 32637 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 addr add 2001:db8:a500::10/64 dev rdx0 noprefixroute nodad
+wait_for 3 rdx1_has_a500
+sleep 0.3
+R ip -6 rule del pref 32637 fwmark 0x1 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 rule del pref 32637 to 2001:db8:a500::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 addr del 2001:db8:a500::10/64 dev rdx0
+wait_for 3 rdx1_lacks_a500
+sleep 0.2
+kill -TERM "$p"
+wait "$p"
+p=""
+assert_output_has "32636:.*from all to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 proto 169" R ip -6 rule show
+R ip -6 rule del pref 32636 to 2001:db8:a500::/64 iif rdx0 lookup main suppress_prefixlength 64 protocol 169
+R ip -6 rule del pref 32700 to 2001:db8:a500::/64 iif rdx0 lookup 200 protocol static
+
+# 10f-7) Downstream slave oif probe rule (pref 32765 fwmark 0x524458 oif rdx1
+#        lookup 16900 proto 169) MUST check full selectors and list order before
+#        installing or deleting:
+#        - A pre-placed TCP-only rule (`ipproto tcp`) at the same pref/mark/oif/
+#          table/proto MUST NOT be wildcard-deleted on normal shutdown (nor leave
+#          an unconditional probe rule behind) or on `--ndp6 off` startup cleanup;
+#        - A TCP-only rule added AFTER relaydx's probe rule MUST survive SIGTERM
+#          while relaydx's leading unconditional probe rule is cleanly removed.
+R ip -6 rule add pref 32765 fwmark 0x524458 oif rdx1 ipproto tcp lookup 16900 protocol 169
+LOG19D="$WORK/relay19d.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19D" 2>&1 &
+p=$!
+relay19d_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19D" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay19d_active 1
+kill -TERM "$p"
+wait "$p"
+p=""
+assert_output_has "32765:.*fwmark 0x524458 oif rdx1 ipproto tcp lookup 16900 proto 169" R ip -6 rule show
+assert_output_lacks "32765:.*from all fwmark 0x524458 oif rdx1 lookup 16900 proto 169" R ip -6 rule show
+
+# Now place an unconditional 32765 rule BEHIND the TCP-only rule and start with --ndp6 off:
+# startup reconciliation MUST NOT delete the preceding TCP-only rule
+R ip -6 rule add pref 32765 fwmark 0x524458 oif rdx1 lookup 16900 protocol 169
+LOG19E="$WORK/relay19e.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 --ndp6 off -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19E" 2>&1 &
+p=$!
+relay19e_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19E" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay19e_active 1
+kill -TERM "$p"
+wait "$p"
+p=""
+assert_output_has "32765:.*fwmark 0x524458 oif rdx1 ipproto tcp lookup 16900 proto 169" R ip -6 rule show
+R ip -6 rule del pref 32765 fwmark 0x524458 oif rdx1 ipproto tcp lookup 16900 protocol 169
+R ip -6 rule del pref 32765 fwmark 0x524458 oif rdx1 lookup 16900 protocol 169
+
+# Coexisting TCP-only rule added AFTER relaydx's unconditional probe rule:
+LOG19F="$WORK/relay19f.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19F" 2>&1 &
+p=$!
+relay19f_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19F" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay19f_active 1
+R ip -6 rule add pref 32765 fwmark 0x524458 oif rdx1 ipproto tcp lookup 16900 protocol 169
+kill -TERM "$p"
+wait "$p"
+p=""
+assert_output_has "32765:.*fwmark 0x524458 oif rdx1 ipproto tcp lookup 16900 proto 169" R ip -6 rule show
+assert_output_lacks "32765:.*from all fwmark 0x524458 oif rdx1 lookup 16900 proto 169" R ip -6 rule show
+R ip -6 rule del pref 32765 fwmark 0x524458 oif rdx1 ipproto tcp lookup 16900 protocol 169
+
+# Failed startup slave oif rule installation (due to preceding ipproto tcp
+# conflict) MUST remain queued for retry and self-heal on route refresh once the
+# conflict is removed (and also self-heal if externally deleted later), then be
+# cleaned up on SIGTERM:
+R ip -6 route del 2001:db8:a500::/64 dev rdx0 2>/dev/null || true
+R ip -6 addr add 2001:db8:a500::10/64 dev rdx0 noprefixroute valid_lft 3600 preferred_lft 1800 nodad
+R ip -6 rule add pref 32765 fwmark 0x524458 oif rdx1 ipproto tcp lookup 16900 protocol 169
+LOG19G="$WORK/relay19g.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19G" 2>&1 &
+p=$!
+relay19g_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19G" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay19g_active 1
+wait_for 3 rdx1_has_a500
+assert_output_lacks "32765:.*from all fwmark 0x524458 oif rdx1 lookup 16900 proto 169" R ip -6 rule show
+R ip -6 rule del pref 32765 fwmark 0x524458 oif rdx1 ipproto tcp lookup 16900 protocol 169
+R ip -6 addr change 2001:db8:a500::10/64 dev rdx0 noprefixroute valid_lft 3500 preferred_lft 1750
+rdx1_oif_rule_installed() {
+    output_has "32765:.*from all fwmark 0x524458 oif rdx1 lookup 16900 proto 169" R ip -6 rule show
+}
+wait_for 3 rdx1_oif_rule_installed || \
+    fail "slave 32765 oif rule was not retried after conflict removal and route refresh"
+assert_output_has "dev rdx1 table 16900" R ip -6 route get 2001:db8:a500::cafe mark 0x524458 oif rdx1
+# External deletion of 32765 must also self-heal on subsequent route refresh
+R ip -6 rule del pref 32765 fwmark 0x524458 oif rdx1 lookup 16900 protocol 169
+R ip -6 addr change 2001:db8:a500::10/64 dev rdx0 noprefixroute valid_lft 3520 preferred_lft 1760
+wait_for 3 rdx1_oif_rule_installed || \
+    fail "slave 32765 oif rule did not self-heal after external deletion"
+assert_output_has "dev rdx1 table 16900" R ip -6 route get 2001:db8:a500::cafe mark 0x524458 oif rdx1
+[ "$(grep -c "Relay active on 2 interfaces" "$LOG19G" || true)" -eq 1 ] || \
+    fail "unexpected daemon reload during 10f-7 slave oif rule retry"
+R ip -6 addr del 2001:db8:a500::10/64 dev rdx0
+wait_for 3 rdx1_lacks_a500
+kill -TERM "$p"
+wait "$p"
+p=""
+assert_output_lacks "32765:.*oif rdx1" R ip -6 rule show
+R ip -6 route flush table 200
+R ip -6 route del 2001:db8:a500::777/128 dev alt1 table 16900 2>/dev/null || true
+R ip link del alt1
+R ip link del alt2
+R ip link del alt0
+assert_output_lacks "proto 169" R ip -6 rule show
+assert_output_lacks "proto 169" R ip -6 route show table 16900
+
+# 10f-8) Downstream probe sending & runtime rule-deletion invalidation under a
+#        downstream default route (`default via fe80::bad dev rdx1`):
+#        (a) When a preceding conflict (`ipproto tcp`) blocks installing the
+#            32765 probe rule, IID pre-warm / solicitation probes MUST be
+#            skipped rather than leaking via `fe80::bad` (no `fe80::bad`
+#            neighbor entry on rdx1), and MUST remain pending so removing the
+#            conflict installs 32765 and probes `2001:db8:a500::2201`.
+#        (b) Deleting 32765 at runtime while `default via fe80::bad dev rdx1`
+#            exists MUST invalidate the cached `installed` state via
+#            RTNLGRP_IPV6_RULE (RTM_DELRULE) so the next probe re-installs
+#            32765 before sending instead of silently routing via `fe80::bad`.
+DOWN0_MAC="$(D cat /sys/class/net/down0/address)"
+R ip -6 neigh flush dev rdx1
+R ip -6 route replace default via fe80::bad dev rdx1 metric 1024
+D ip -6 addr flush dev down0 scope global
+D ip -6 addr add fe80::2201/64 dev down0 nodad 2>/dev/null || true
+D ip -6 addr add 2001:db8:a500::2201/64 dev down0 nodad
+D ip -6 addr add 2001:db8:a500::beef/64 dev down0 nodad
+R ip -6 neigh replace fe80::2201 lladdr "$DOWN0_MAC" dev rdx1 nud stale
+R ip -6 addr add 2001:db8:a500::10/64 dev rdx0 noprefixroute nodad
+R ip -6 route replace 2001:db8:a500::/64 dev rdx0 proto ra metric 600
+assert_output_has "via fe80::bad dev rdx1" R ip -6 route get 2001:db8:a500::beef oif rdx1
+R ip -6 rule add pref 32765 fwmark 0x524458 oif rdx1 ipproto tcp lookup 16900 protocol 169
+LOG19H="$WORK/relay19h.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19H" 2>&1 &
+p=$!
+relay19h_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19H" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay19h_active 1 || fail "relay19h did not become active"
+wait_for 3 rdx1_has_a500 || fail "rdx1 did not mirror 2001:db8:a500::10/64 in 10f-8"
+R ip -6 neigh replace fe80::2201 lladdr "$DOWN0_MAC" dev rdx1 nud reachable
+sleep 0.3
+assert_output_lacks "fe80::bad" R ip -6 neigh show dev rdx1
+assert_output_lacks "2001:db8:a500::2201" R ip -6 route show table main
+assert_output_lacks "32765:.*from all fwmark 0x524458 oif rdx1 lookup 16900 proto 169" R ip -6 rule show
+
+R ip -6 rule del pref 32765 fwmark 0x524458 oif rdx1 ipproto tcp lookup 16900 protocol 169
+wait_for 3 rdx1_oif_rule_installed || \
+    fail "32765 oif rule was not installed upon removing conflicting ipproto tcp rule"
+rdx1_learned_2201() {
+    output_has "2001:db8:a500::2201 dev rdx1 proto 169" R ip -6 route show table main
+}
+wait_for 3 rdx1_learned_2201 || \
+    fail "deferred IID pre-warm did not learn 2001:db8:a500::2201 after conflict removal"
+assert_output_lacks "fe80::bad" R ip -6 neigh show dev rdx1
+
+U ip -6 addr flush dev up0 scope global
+U ip -6 addr add 2001:db8:a500::1/64 dev up0 nodad
+R ip -6 rule del pref 32765 fwmark 0x524458 oif rdx1 lookup 16900 protocol 169
+assert_output_lacks "32765:.*from all fwmark 0x524458 oif rdx1 lookup 16900 proto 169" R ip -6 rule show
+U ping -6 -c 3 -W 4 2001:db8:a500::beef >/dev/null || \
+    fail "upstream NS probe for 2001:db8:a500::beef failed after runtime 32765 deletion"
+wait_for 3 rdx1_oif_rule_installed || \
+    fail "32765 oif rule was not restored on probe after runtime deletion under default route"
+assert_output_has "2001:db8:a500::beef dev rdx1 proto 169" R ip -6 route show table main
+assert_output_lacks "fe80::bad" R ip -6 neigh show dev rdx1
+[ "$(grep -c "Relay active on 2 interfaces" "$LOG19H" || true)" -eq 1 ] || \
+    fail "unexpected daemon reload during 10f-8"
+
+kill -TERM "$p"
+wait "$p"
+p=""
+U ip -6 addr flush dev up0 scope global
+D ip -6 addr del fe80::2201/64 dev down0 2>/dev/null || true
+D ip -6 addr flush dev down0 scope global
+R ip -6 route del 2001:db8:a500::/64 dev rdx0 proto ra metric 600 2>/dev/null || true
+R ip -6 route del default via fe80::bad dev rdx1 metric 1024 2>/dev/null || true
+R ip -6 addr flush dev rdx0 scope global
+R ip -6 neigh flush dev rdx1
+assert_output_lacks "proto 169" R ip -6 rule show
+assert_output_lacks "proto 169" R ip -6 route show table 16900
+
+# 10f-9) Runtime deletion of inbound main-table protection rule (pref 32636) or
+#        table 16900 probe prefix route WITHOUT upstream address lifetime refresh:
+#        (a) Deleting only pref 32636 (`lookup main suppress_prefixlength 64`)
+#            while pref 32637 (`lookup 16900`) remains MUST self-heal 32636 via
+#            RTM_DELRULE so unmarked inbound traffic still hits RT_TABLE_MAIN
+#            fd42::55/128 (alt0); if a preceding conflict at 32636 prevents
+#            restoring clean head ownership, relaydx MUST withdraw its own 32637
+#            forwarding rule first so fd42::55/128 is still never bypassed.
+#        (b) Deleting fd42::/64 in table 16900 while keeping 32765 and a
+#            downstream default route (`default via fe80::bad dev rdx1`) MUST
+#            restore fd42::/64 with its remaining monotonic lifetime on
+#            RTM_DELROUTE, and downstream probes MUST NOT resolve `fe80::bad`
+#            (including for unmirrored off-link targets without any 16900 route).
+R ip link add alt0 type dummy
+R ip link set alt0 up
+R ip -6 route replace fd42::55/128 dev alt0
+R ip -6 route replace default via fe80::bad dev rdx1 metric 1024
+R ip -6 neigh flush dev rdx1
+D ip -6 addr flush dev down0 scope global
+D ip -6 addr add fe80::2201/64 dev down0 nodad 2>/dev/null || true
+D ip -6 addr add fd42::2201/64 dev down0 nodad
+R ip -6 addr add fd42::10/64 dev rdx0 noprefixroute valid_lft 40 preferred_lft 20 nodad
+R ip -6 route replace fd42::/64 dev rdx0 proto ra metric 600
+LOG19I="$WORK/relay19i.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19I" 2>&1 &
+p=$!
+relay19i_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19I" 2>/dev/null || true)" -ge "$1" ]
+}
+rdx1_has_fd42() {
+    output_has "fd42::10/64" R ip -6 addr show dev rdx1 scope global
+}
+fd42_pair_installed() {
+    output_has "32636:.*from all to fd42::/64 iif rdx0 lookup main suppress_prefixlength 64 proto 169" R ip -6 rule show &&
+    output_has "32637:.*from all to fd42::/64 iif rdx0 lookup 16900 proto 169" R ip -6 rule show
+}
+fd42_suppress_installed() {
+    output_has "32636:.*from all to fd42::/64 iif rdx0 lookup main suppress_prefixlength 64 proto 169" R ip -6 rule show
+}
+fd42_lookup_withdrawn() {
+    ! output_has "32637:.*to fd42::/64 iif rdx0 lookup 16900" R ip -6 rule show
+}
+fd42_table16900_present() {
+    output_has "fd42::/64.*proto 169" R ip -6 route show table 16900 dev rdx1
+}
+rdx1_learned_fd42_2201() {
+    output_has "fd42::2201 dev rdx1 proto 169" R ip -6 route show table main
+}
+wait_for 5 relay19i_active 1 || fail "relay19i did not become active"
+wait_for 3 rdx1_has_fd42 || fail "rdx1 did not mirror fd42::10/64 in 10f-9"
+wait_for 3 fd42_pair_installed || fail "fd42::/64 inbound rule pair not installed in 10f-9"
+assert_output_has "dev alt0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::cafe from fd42::1 iif rdx0
+
+# (a1) Delete ONLY pref 32636 with NO upstream address lifetime refresh
+R ip -6 rule del pref 32636 to fd42::/64 iif rdx0 lookup main suppress_prefixlength 64 protocol 169
+wait_for 3 fd42_suppress_installed || \
+    fail "32636 inbound main-table protection rule did not self-heal without lifetime refresh"
+assert_output_has "dev alt0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::cafe from fd42::1 iif rdx0
+
+# (b1) Elapse 6s of valid_lft 40, then delete ONLY table 16900 fd42::/64 route
+#      with NO upstream address refresh, and trigger IID pre-warm
+sleep 6
+R ip -6 route del fd42::/64 dev rdx1 table 16900
+R ip -6 neigh replace fe80::2201 lladdr "$DOWN0_MAC" dev rdx1 nud reachable
+wait_for 3 fd42_table16900_present || \
+    fail "table 16900 fd42::/64 route was not restored on RTM_DELROUTE"
+out_exp_fd42="$(R ip -6 route show table 16900 dev rdx1)"
+exp_fd42=$(sed -n 's/.*fd42::\/64.*expires \([0-9]*\)sec.*/\1/p' <<<"$out_exp_fd42")
+exp_fd42="${exp_fd42%%$'\n'*}"
+[ -n "$exp_fd42" ] || fail "restored fd42::/64 route in table 16900 lost finite expires"
+[ "$exp_fd42" -ge 24 ] || fail "expected restored fd42::/64 expires >= 24s, got ${exp_fd42}s"
+[ "$exp_fd42" -le 35 ] || fail "expected restored fd42::/64 expires <= 35s, got ${exp_fd42}s"
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::2201 mark 0x524458 oif rdx1
+assert_output_lacks "via fe80::bad" R ip -6 route get fd42::2201 mark 0x524458 oif rdx1
+assert_output_lacks "fe80::bad" R ip -6 neigh show dev rdx1
+wait_for 3 rdx1_learned_fd42_2201 || \
+    fail "IID pre-warm did not learn fd42::2201 after table 16900 route deletion"
+assert_output_lacks "fe80::bad" R ip -6 neigh show dev rdx1
+
+# (b2) Upstream NS for an unmirrored prefix (no covering route in table 16900)
+#      MUST NOT fall through 32765 to RT_TABLE_MAIN `default via fe80::bad`
+U ip -6 addr flush dev up0 scope global
+U ip -6 addr add fd99::1/64 dev up0 nodad
+U ping -6 -c 1 -W 1 fd99::beef >/dev/null 2>&1 || true
+sleep 0.3
+assert_output_lacks "fe80::bad" R ip -6 neigh show dev rdx1
+U ip -6 addr flush dev up0 scope global
+
+# (a2) Place a narrow conflict behind 32636, then delete the leading `from all`
+#      32636 rule (with NO upstream address refresh): since clean head ownership
+#      at 32636 cannot be restored, relaydx MUST withdraw its own 32637 lookup
+#      rule first so unmarked traffic outside 2001:db8:feed::/64 still hits alt0
+R ip -6 rule add pref 32636 from 2001:db8:feed::/64 to fd42::/64 iif rdx0 lookup main suppress_prefixlength 64 protocol 169
+R ip -6 rule del pref 32636 to fd42::/64 iif rdx0 lookup main suppress_prefixlength 64 protocol 169
+wait_for 3 fd42_lookup_withdrawn || \
+    fail "32637 forwarding rule remained exposed when 32636 clean head ownership could not be restored"
+assert_output_has "32636:.*from 2001:db8:feed::/64 to fd42::/64" R ip -6 rule show
+assert_output_has "dev alt0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+[ "$(grep -c "Relay active on 2 interfaces" "$LOG19I" || true)" -eq 1 ] || \
+    fail "unexpected daemon reload during 10f-9"
+
+kill -TERM "$p"
+wait "$p"
+p=""
+R ip -6 rule del pref 32636 from 2001:db8:feed::/64 to fd42::/64 iif rdx0 lookup main suppress_prefixlength 64 protocol 169
+D ip -6 addr del fe80::2201/64 dev down0 2>/dev/null || true
+D ip -6 addr flush dev down0 scope global
+R ip -6 route del fd42::/64 dev rdx0 proto ra metric 600 2>/dev/null || true
+R ip -6 route del default via fe80::bad dev rdx1 metric 1024 2>/dev/null || true
+R ip -6 route del fd42::55/128 dev alt0 2>/dev/null || true
+R ip link del alt0
+R ip -6 addr flush dev rdx0 scope global
+R ip -6 addr flush dev rdx1 scope global
+R ip -6 neigh flush dev rdx1
+assert_output_lacks "proto 169" R ip -6 rule show
+assert_output_lacks "proto 169" R ip -6 route show table 16900
+
+# 10f-10) (a) Deleting ONLY pref 32637 (`lookup 16900`) while keeping pref 32636
+#             main-table protection and active upstream prefix fd42::/64 (with NO
+#             upstream address lifetime refresh) MUST restore 32637 so unknown
+#             targets in fd42::/64 steer back to rdx1 (table 16900) rather than
+#             leaking back out rdx0, while active rollback state (10f-9 a2) still
+#             stays withdrawn.
+#         (b) Pre-send on-link route check (`RTM_GETROUTE`) MUST carry
+#             `RTA_IP_PROTO = IPPROTO_ICMPV6`: when a higher-priority rule
+#             matches `fwmark 0x524458 oif rdx1 ipproto ipv6-icmp lookup 402`
+#             (`default via fe80::bad dev rdx1`), downstream probes MUST NOT be
+#             fooled by a protocol-unaware table 16900 match into probing
+#             `fe80::bad`, and MUST stay deferred until that rule is removed.
+R ip link add alt0 type dummy
+R ip link set alt0 up
+R ip -6 route replace fd42::99/128 dev alt0
+R ip -6 neigh flush dev rdx1
+D ip -6 addr flush dev down0 scope global
+D ip -6 addr add fe80::2201/64 dev down0 nodad 2>/dev/null || true
+D ip -6 addr add fd42::2201/64 dev down0 nodad
+R ip -6 addr add fd42::10/64 dev rdx0 noprefixroute valid_lft 120 preferred_lft 60 nodad
+R ip -6 route replace fd42::/64 dev rdx0 proto ra metric 600
+LOG19J="$WORK/relay19j.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19J" 2>&1 &
+p=$!
+relay19j_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19J" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay19j_active 1 || fail "relay19j did not become active"
+wait_for 3 rdx1_has_fd42 || fail "rdx1 did not mirror fd42::10/64 in 10f-10"
+wait_for 3 fd42_pair_installed || fail "fd42::/64 inbound rule pair not installed in 10f-10"
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_has "dev alt0" R ip -6 route get fd42::99 from fd42::1 iif rdx0
+
+# (a) Delete ONLY pref 32637 with NO upstream address lifetime refresh
+R ip -6 rule del pref 32637 to fd42::/64 iif rdx0 lookup 16900 protocol 169
+wait_for 3 fd42_pair_installed || \
+    fail "32637 inbound lookup 16900 rule was not restored without lifetime refresh"
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_lacks "dev rdx0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_has "dev alt0" R ip -6 route get fd42::99 from fd42::1 iif rdx0
+
+# (b) Higher-priority marked ICMPv6-only rule routing via fe80::bad in table 402
+R ip -6 route replace default via fe80::bad dev rdx1 table 402
+R ip -6 rule add pref 32760 fwmark 0x524458 oif rdx1 ipproto ipv6-icmp lookup 402 protocol static
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::2201 mark 0x524458 oif rdx1
+assert_output_lacks "via fe80::bad" R ip -6 route get fd42::2201 mark 0x524458 oif rdx1
+assert_output_has "via fe80::bad dev rdx1 table 402" R ip -6 route get fd42::2201 mark 0x524458 oif rdx1 ipproto ipv6-icmp
+R ip -6 neigh replace fe80::2201 lladdr "$DOWN0_MAC" dev rdx1 nud reachable
+sleep 0.3
+assert_output_lacks "fe80::bad" R ip -6 neigh show dev rdx1
+assert_output_lacks "fd42::2201" R ip -6 route show table main
+
+R ip -6 rule del pref 32760 fwmark 0x524458 oif rdx1 ipproto ipv6-icmp lookup 402 protocol static
+wait_for 3 rdx1_learned_fd42_2201 || \
+    fail "deferred IID pre-warm did not learn fd42::2201 after removing pref 32760 ipv6-icmp gateway rule"
+assert_output_lacks "fe80::bad" R ip -6 neigh show dev rdx1
+[ "$(grep -c "Relay active on 2 interfaces" "$LOG19J" || true)" -eq 1 ] || \
+    fail "unexpected daemon reload during 10f-10"
+
+kill -TERM "$p"
+wait "$p"
+p=""
+R ip -6 route flush table 402
+D ip -6 addr del fe80::2201/64 dev down0 2>/dev/null || true
+D ip -6 addr flush dev down0 scope global
+R ip -6 route del fd42::/64 dev rdx0 proto ra metric 600 2>/dev/null || true
+R ip -6 route del fd42::99/128 dev alt0 2>/dev/null || true
+R ip link del alt0
+R ip -6 addr flush dev rdx0 scope global
+R ip -6 addr flush dev rdx1 scope global
+R ip -6 neigh flush dev rdx1
+assert_output_lacks "proto 169" R ip -6 rule show
+assert_output_lacks "proto 169" R ip -6 route show table 16900
+
+# 10f-11) (a) When repeated deletion (4x within 2s) of pref 32637 (`lookup 16900`)
+#             or pref 32636 (`suppress_prefixlength`) trips the self-heal rate
+#             limiter on a permanent upstream /64, relaydx MUST pause immediate
+#             re-installation during the window, retain pending recovery state,
+#             and automatically re-verify prefix validity and restore the rule
+#             pair with backoff after cooldown WITHOUT any address refresh or
+#             daemon reload.
+#         (b) Pre-placing oif-less policy rules at the SAME priority 32765
+#             (`pref 32765 ... ipproto ipv6-icmp lookup 402` -> `via fe80::bad`)
+#             before relaydx starts MUST block probe transmission while active,
+#             stay deferred if a partial deletion still routes ICMPv6 via
+#             gateway, and retry deferred IID pre-warm as soon as removing the
+#             remaining oif-less 32765 rule restores on-link table 16900 routing
+#             (even while `default via fe80::bad` remains in table 402).
+R ip link add alt0 type dummy
+R ip link set alt0 up
+R ip -6 route replace fd42::99/128 dev alt0
+R ip -6 neigh flush dev rdx1
+R ip -6 addr add fd42::10/64 dev rdx0 noprefixroute nodad
+R ip -6 route replace fd42::/64 dev rdx0 proto ra metric 600
+LOG19K="$WORK/relay19k.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19K" 2>&1 &
+p=$!
+relay19k_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19K" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay19k_active 1 || fail "relay19k did not become active"
+wait_for 3 rdx1_has_fd42 || fail "rdx1 did not mirror permanent fd42::10/64 in 10f-11a"
+wait_for 3 fd42_pair_installed || fail "fd42::/64 inbound rule pair not installed in 10f-11a"
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_has "dev alt0" R ip -6 route get fd42::99 from fd42::1 iif rdx0
+
+# (a1) Delete pref 32637 four times within the 2s burst window on a permanent /64
+for _ in 1 2 3 4; do
+    wait_for 1 fd42_pair_installed || fail "32637 did not heal prior to burst limit in 10f-11a"
+    R ip -6 rule del pref 32637 to fd42::/64 iif rdx0 lookup 16900 protocol 169
+done
+wait_for 1 fd42_lookup_withdrawn || \
+    fail "4th rapid 32637 deletion did not enter rate-limit cooldown"
+wait_for 4 fd42_pair_installed || \
+    fail "inbound rule pair did not auto-recover after 32637 rate-limit cooldown expired"
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_lacks "dev rdx0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_has "dev alt0" R ip -6 route get fd42::99 from fd42::1 iif rdx0
+
+# (a2) Ensure fresh window, then delete pref 32636 four times within 2s: main-table
+#      /128 MUST remain protected during cooldown and full pair MUST auto-recover after
+sleep 2.2
+for _ in 1 2 3 4; do
+    wait_for 1 fd42_pair_installed || fail "32636 did not heal prior to burst limit in 10f-11a"
+    R ip -6 rule del pref 32636 to fd42::/64 iif rdx0 lookup main suppress_prefixlength 64 protocol 169
+done
+wait_for 1 fd42_lookup_withdrawn || \
+    fail "4th rapid 32636 deletion did not withdraw 32637 during cooldown"
+assert_output_has "dev alt0" R ip -6 route get fd42::99 from fd42::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get fd42::99 from fd42::1 iif rdx0
+wait_for 6 fd42_pair_installed || \
+    fail "inbound rule pair did not auto-recover after 32636 rate-limit cooldown expired"
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_has "dev alt0" R ip -6 route get fd42::99 from fd42::1 iif rdx0
+[ "$(grep -c "Relay active on 2 interfaces" "$LOG19K" || true)" -eq 1 ] || \
+    fail "unexpected daemon reload during 10f-11a"
+
+kill -TERM "$p"
+wait "$p"
+p=""
+assert_output_lacks "proto 169" R ip -6 rule show
+assert_output_lacks "proto 169" R ip -6 route show table 16900
+
+# (b) Same-priority (pref 32765) oif-less ICMPv6 rules pre-placed BEFORE startup
+R ip -6 neigh flush dev rdx1
+D ip -6 addr flush dev down0 scope global
+D ip -6 addr add fe80::2201/64 dev down0 nodad 2>/dev/null || true
+D ip -6 addr add fd42::2201/64 dev down0 nodad
+R ip -6 neigh replace fe80::2201 lladdr "$DOWN0_MAC" dev rdx1 nud stale
+R ip -6 route replace default via fe80::bad dev rdx1 table 402
+R ip -6 rule add pref 32765 fwmark 0x524458 ipproto ipv6-icmp lookup 402 protocol static
+R ip -6 rule add pref 32765 to fd42::/64 ipproto ipv6-icmp lookup 402 protocol static
+LOG19L="$WORK/relay19l.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19L" 2>&1 &
+p=$!
+relay19l_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19L" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay19l_active 1 || fail "relay19l did not become active"
+wait_for 3 rdx1_has_fd42 || fail "rdx1 did not mirror fd42::10/64 in 10f-11b"
+wait_for 3 rdx1_oif_rule_installed || fail "rdx1 32765 oif rule not installed behind oif-less 32765 rules"
+assert_output_has "via fe80::bad dev rdx1 table 402" R ip -6 route get fd42::2201 mark 0x524458 oif rdx1 ipproto ipv6-icmp
+sleep 0.3
+assert_output_lacks "fe80::bad" R ip -6 neigh show dev rdx1
+assert_output_lacks "fd42::2201" R ip -6 route show table main
+
+# Remove ONLY the first oif-less 32765 rule: second oif-less 32765 rule still routes
+# ICMPv6 via fe80::bad, so probe MUST stay suppressed
+R ip -6 rule del pref 32765 fwmark 0x524458 ipproto ipv6-icmp lookup 402 protocol static
+assert_output_has "via fe80::bad dev rdx1 table 402" R ip -6 route get fd42::2201 mark 0x524458 oif rdx1 ipproto ipv6-icmp
+sleep 0.3
+assert_output_lacks "fe80::bad" R ip -6 neigh show dev rdx1
+assert_output_lacks "fd42::2201" R ip -6 route show table main
+
+# Remove the remaining oif-less 32765 rule WITHOUT touching table 402's gateway route:
+# ICMPv6 lookup now hits relaydx's 32765 oif rule (table 16900 on-link), and deferred
+# IID pre-warm MUST immediately retry and learn fd42::2201/128
+R ip -6 rule del pref 32765 to fd42::/64 ipproto ipv6-icmp lookup 402 protocol static
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::2201 mark 0x524458 oif rdx1 ipproto ipv6-icmp
+wait_for 3 rdx1_learned_fd42_2201 || \
+    fail "deferred IID pre-warm did not retry after removing same-priority oif-less 32765 rule"
+assert_output_lacks "fe80::bad" R ip -6 neigh show dev rdx1
+[ "$(grep -c "Relay active on 2 interfaces" "$LOG19L" || true)" -eq 1 ] || \
+    fail "unexpected daemon reload during 10f-11b"
+
+kill -TERM "$p"
+wait "$p"
+p=""
+R ip -6 route flush table 402
+D ip -6 addr del fe80::2201/64 dev down0 2>/dev/null || true
+D ip -6 addr flush dev down0 scope global
+R ip -6 route del fd42::/64 dev rdx0 proto ra metric 600 2>/dev/null || true
+R ip -6 route del fd42::99/128 dev alt0 2>/dev/null || true
+R ip link del alt0
+R ip -6 addr flush dev rdx0 scope global
+R ip -6 addr flush dev rdx1 scope global
+R ip -6 neigh flush dev rdx1
+assert_output_lacks "proto 169" R ip -6 rule show
+assert_output_lacks "proto 169" R ip -6 route show table 16900
+
+# 10f-12) Initial EEXIST on inbound rule installation (a narrow `proto 169`
+#         rule at pref 32637 or pref 32636, whether encountered when an
+#         upstream prefix is added at runtime or during initial startup sync)
+#         MUST record the prefix as pending while leaving the external rule
+#         untouched: once the conflicting rule is deleted (`RTM_DELRULE`),
+#         relaydx MUST automatically re-verify and install the 32636/32637 rule
+#         pair WITHOUT any upstream address lifetime refresh or daemon reload.
+R ip link add alt0 type dummy
+R ip link set alt0 up
+R ip -6 route replace fd42::99/128 dev alt0
+R ip -6 neigh flush dev rdx1
+LOG19M="$WORK/relay19m.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19M" 2>&1 &
+p=$!
+relay19m_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19M" 2>/dev/null || true)" -ge "$1" ]
+}
+rdx1_lacks_fd42() {
+    ! rdx1_has_fd42
+}
+wait_for 5 relay19m_active 1 || fail "relay19m did not become active"
+
+# (a) Source-scoped `proto 169` rule at pref 32637 placed BEFORE adding upstream fd42::10/64
+R ip -6 rule add pref 32637 from 2001:db8:feed::/64 to fd42::/64 iif rdx0 lookup 16900 protocol 169
+R ip -6 addr add fd42::10/64 dev rdx0 noprefixroute nodad
+R ip -6 route replace fd42::/64 dev rdx0 proto ra metric 600
+wait_for 3 rdx1_has_fd42 || fail "rdx1 did not mirror fd42::10/64 in 10f-12a"
+sleep 0.3
+assert_output_has "32637:.*from 2001:db8:feed::/64 to fd42::/64 iif rdx0 lookup 16900 proto 169" R ip -6 rule show
+assert_output_lacks "32636:.*fd42::/64" R ip -6 rule show
+assert_output_lacks "32637:.*from all to fd42::/64" R ip -6 rule show
+assert_output_has "dev rdx0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_has "dev alt0" R ip -6 route get fd42::99 from fd42::1 iif rdx0
+
+# Delete conflicting 32637 rule with NO upstream address lifetime refresh
+R ip -6 rule del pref 32637 from 2001:db8:feed::/64 to fd42::/64 iif rdx0 lookup 16900 protocol 169
+wait_for 3 fd42_pair_installed || \
+    fail "10f-12a: inbound rule pair did not install after deleting initial 32637 EEXIST conflict"
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_lacks "dev rdx0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_has "dev alt0" R ip -6 route get fd42::99 from fd42::1 iif rdx0
+
+# (b) Source-scoped `proto 169` rule at pref 32636 placed BEFORE adding upstream fd42::10/64
+R ip -6 addr del fd42::10/64 dev rdx0
+wait_for 3 rdx1_lacks_fd42 || fail "rdx1 did not withdraw fd42::10/64 after 10f-12a"
+assert_output_lacks "32636:.*fd42::/64" R ip -6 rule show
+assert_output_lacks "32637:.*fd42::/64" R ip -6 rule show
+
+R ip -6 rule add pref 32636 from 2001:db8:feed::/64 to fd42::/64 iif rdx0 lookup main suppress_prefixlength 64 protocol 169
+R ip -6 addr add fd42::10/64 dev rdx0 noprefixroute nodad
+wait_for 3 rdx1_has_fd42 || fail "rdx1 did not mirror fd42::10/64 in 10f-12b"
+sleep 0.3
+assert_output_has "32636:.*from 2001:db8:feed::/64 to fd42::/64" R ip -6 rule show
+assert_output_lacks "32637:.*fd42::/64" R ip -6 rule show
+assert_output_has "dev rdx0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+
+R ip -6 rule del pref 32636 from 2001:db8:feed::/64 to fd42::/64 iif rdx0 lookup main suppress_prefixlength 64 protocol 169
+wait_for 3 fd42_pair_installed || \
+    fail "10f-12b: inbound rule pair did not install after deleting initial 32636 EEXIST conflict"
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_lacks "dev rdx0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_has "dev alt0" R ip -6 route get fd42::99 from fd42::1 iif rdx0
+[ "$(grep -c "Relay active on 2 interfaces" "$LOG19M" || true)" -eq 1 ] || \
+    fail "unexpected daemon reload during 10f-12a/b"
+
+kill -TERM "$p"
+wait "$p"
+p=""
+assert_output_lacks "proto 169" R ip -6 rule show
+
+# (c) Both source-scoped `proto 169` rule at pref 32637 and upstream fd42::10/64
+#     present BEFORE relaydx starts (`sync_all_master_prefix_rules` EEXIST)
+R ip -6 rule add pref 32637 from 2001:db8:feed::/64 to fd42::/64 iif rdx0 lookup 16900 protocol 169
+LOG19N="$WORK/relay19n.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19N" 2>&1 &
+p=$!
+relay19n_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19N" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay19n_active 1 || fail "relay19n did not become active"
+wait_for 3 rdx1_has_fd42 || fail "rdx1 did not mirror fd42::10/64 in 10f-12c"
+sleep 0.3
+assert_output_has "32637:.*from 2001:db8:feed::/64 to fd42::/64 iif rdx0 lookup 16900 proto 169" R ip -6 rule show
+assert_output_lacks "32636:.*fd42::/64" R ip -6 rule show
+assert_output_lacks "32637:.*from all to fd42::/64" R ip -6 rule show
+assert_output_has "dev rdx0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+
+R ip -6 rule del pref 32637 from 2001:db8:feed::/64 to fd42::/64 iif rdx0 lookup 16900 protocol 169
+wait_for 3 fd42_pair_installed || \
+    fail "10f-12c: inbound rule pair did not install after deleting startup 32637 EEXIST conflict"
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_lacks "dev rdx0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_has "dev alt0" R ip -6 route get fd42::99 from fd42::1 iif rdx0
+
+# (d) Conflicting `proto 169` rules carrying BOTH `iif rdx0` and `oif rdx1`
+#     (at pref 32637 and pref 32636): RTM_DELRULE carries FRA_OIFNAME as well
+#     as FRA_IIFNAME, and MUST NOT be skipped by `!has_oif`
+R ip -6 addr del fd42::10/64 dev rdx0
+wait_for 3 rdx1_lacks_fd42 || fail "rdx1 did not withdraw fd42::10/64 after 10f-12c"
+assert_output_lacks "32636:.*fd42::/64" R ip -6 rule show
+assert_output_lacks "32637:.*fd42::/64" R ip -6 rule show
+
+R ip -6 rule add pref 32637 to fd42::/64 iif rdx0 oif rdx1 lookup 16900 protocol 169
+R ip -6 addr add fd42::10/64 dev rdx0 noprefixroute nodad
+wait_for 3 rdx1_has_fd42 || fail "rdx1 did not mirror fd42::10/64 in 10f-12d (32637)"
+sleep 0.3
+assert_output_has "32637:.*to fd42::/64 iif rdx0 oif rdx1 lookup 16900 proto 169" R ip -6 rule show
+assert_output_lacks "32636:.*fd42::/64" R ip -6 rule show
+assert_output_has "dev rdx0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_lacks "table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+
+R ip -6 rule del pref 32637 to fd42::/64 iif rdx0 oif rdx1 lookup 16900 protocol 169
+wait_for 3 fd42_pair_installed || \
+    fail "10f-12d: inbound rule pair did not install after deleting iif+oif 32637 conflict"
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_lacks "dev rdx0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_has "dev alt0" R ip -6 route get fd42::99 from fd42::1 iif rdx0
+
+R ip -6 addr del fd42::10/64 dev rdx0
+wait_for 3 rdx1_lacks_fd42 || fail "rdx1 did not withdraw fd42::10/64 in 10f-12d"
+R ip -6 rule add pref 32636 to fd42::/64 iif rdx0 oif rdx1 lookup main suppress_prefixlength 64 protocol 169
+R ip -6 addr add fd42::10/64 dev rdx0 noprefixroute nodad
+wait_for 3 rdx1_has_fd42 || fail "rdx1 did not mirror fd42::10/64 in 10f-12d (32636)"
+sleep 0.3
+assert_output_has "32636:.*to fd42::/64 iif rdx0 oif rdx1 lookup main suppress_prefixlength 64 proto 169" R ip -6 rule show
+assert_output_lacks "32637:.*fd42::/64" R ip -6 rule show
+assert_output_has "dev rdx0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+
+R ip -6 rule del pref 32636 to fd42::/64 iif rdx0 oif rdx1 lookup main suppress_prefixlength 64 protocol 169
+wait_for 3 fd42_pair_installed || \
+    fail "10f-12d: inbound rule pair did not install after deleting iif+oif 32636 conflict"
+assert_output_has "dev rdx1 table 16900" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_lacks "dev rdx0" R ip -6 route get fd42::55 from fd42::1 iif rdx0
+assert_output_has "dev alt0" R ip -6 route get fd42::99 from fd42::1 iif rdx0
+[ "$(grep -c "Relay active on 2 interfaces" "$LOG19N" || true)" -eq 1 ] || \
+    fail "unexpected daemon reload during 10f-12c/d"
+
+kill -TERM "$p"
+wait "$p"
+p=""
+# Also verify a pref 32765 conflict carrying `iif rdx0` + `to fd42::/64` + `oif rdx1`
+# is not short-circuited before slave_oif_rules recovery
+R ip -6 rule add pref 32765 to fd42::/64 iif rdx0 fwmark 0x524458 oif rdx1 lookup 16900 protocol 169
+LOG19O="$WORK/relay19o.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG19O" 2>&1 &
+p=$!
+relay19o_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG19O" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay19o_active 1 || fail "relay19o did not become active"
+assert_output_lacks "32765:.*from all fwmark 0x524458 oif rdx1 lookup 16900 proto 169" R ip -6 rule show
+R ip -6 rule del pref 32765 to fd42::/64 iif rdx0 fwmark 0x524458 oif rdx1 lookup 16900 protocol 169
+wait_for 3 rdx1_oif_rule_installed || \
+    fail "10f-12d: slave 32765 oif rule did not install after deleting iif+dst+oif 32765 conflict"
+
+kill -TERM "$p"
+wait "$p"
+p=""
+R ip -6 route del fd42::/64 dev rdx0 proto ra metric 600 2>/dev/null || true
+R ip -6 route del fd42::99/128 dev alt0 2>/dev/null || true
+R ip link del alt0
+R ip -6 addr flush dev rdx0 scope global
+R ip -6 addr flush dev rdx1 scope global
+R ip -6 neigh flush dev rdx1
+assert_output_lacks "proto 169" R ip -6 rule show
+assert_output_lacks "proto 169" R ip -6 route show table 16900
+
+# 10g) SIGKILL followed by swapping -u and -d (-u rdx0 -d rdx1 -> -u rdx1 -d rdx0)
+#      MUST purge the old proto 169 mirrored address on rdx1 instead of treating
+#      it as a real upstream address and mirroring it back onto rdx0
+R ip -6 addr flush dev rdx0 scope global
+R ip -6 addr flush dev rdx1 scope global
+R ip -6 addr add 2001:db8:a600::10/64 dev rdx0 noprefixroute nodad
+LOG20A="$WORK/relay20a.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG20A" 2>&1 &
+p=$!
+relay20a_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG20A" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay20a_active 1
+rdx1_has_a600() {
+    output_has "2001:db8:a600::10/64" R ip -6 addr show dev rdx1 scope global
+}
+wait_for 3 rdx1_has_a600
+kill -KILL "$p"
+wait "$p" 2>/dev/null || true
+p=""
+
+R ip -6 addr flush dev rdx0 scope global
+R ip -6 addr add 2001:db8:a601::10/64 dev rdx1 noprefixroute nodad
+LOG20B="$WORK/relay20b.log"
+nsenter --net=/run/netns/nsrelay "$BIN" -vv -6 -u rdx1 -d rdx0 --no-sysctl \
+    >"$LOG20B" 2>&1 &
+p=$!
+relay20b_active() {
+    [ "$(grep -c "Relay active on 2 interfaces" "$LOG20B" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay20b_active 1
+rdx0_has_a601() {
+    output_has "2001:db8:a601::10/64" R ip -6 addr show dev rdx0 scope global
+}
+wait_for 3 rdx0_has_a601
+sleep 0.6
+assert_output_lacks "2001:db8:a600:" R ip -6 addr show dev rdx1 scope global
+assert_output_lacks "2001:db8:a600:" R ip -6 addr show dev rdx0 scope global
+assert_output_lacks "2001:db8:a600:" R ip -6 rule show
+assert_output_lacks "2001:db8:a600:" R ip -6 route show table 16900
+assert_output_has "to 2001:db8:a601::/64 iif rdx1 lookup 16900 proto 169" R ip -6 rule show
+[ "$(grep -c "Relay active on 2 interfaces" "$LOG20B" || true)" -eq 1 ] || \
+    fail "unexpected reload after swapping upstream and downstream"
+
+kill -TERM "$p"
+wait "$p"
+p=""
+assert_output_lacks "proto 169" R ip -6 rule show
+assert_output_lacks "proto 169" R ip -6 route show table 16900
+
+echo "[PASS] 10. Cold-reboot 3-layer NDP self-healing (IID pre-warm, 0-drop iif 16900, STALE keepalive & external isolation) verified"
 echo "ALL_HOTSPOT_SWITCH_E2E_PASSED"

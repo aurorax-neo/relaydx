@@ -269,6 +269,7 @@ static inline void relayd_del_route(struct relayd_host *host,
 int init_router_discovery_relay(const struct relayd_config *relayd_config);
 int init_dhcpv6_relay(const struct relayd_config *relayd_config);
 int init_ndp_proxy(const struct relayd_config *relayd_config);
+void relayd_cleanup_stale_ndp_state(const struct relayd_config *relayd_config);
 void deinit_router_discovery_relay(void);
 void reset_router_discovery_relay_cache(void);
 void router_discovery_relay_note_link_reset(void);

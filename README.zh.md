@@ -37,7 +37,7 @@ sudo cmake --install cmake-build-linux --prefix /usr
 可使用以下命令下载并安装：
 
 ```sh
-VERSION=v0.2.2
+VERSION=v0.2.3
 TARGET=x86_64-unknown-linux-musl
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz.sha256"
@@ -58,7 +58,7 @@ TARGET=aarch64-unknown-linux-musl
 每个压缩包只有一个顶层目录，内部为简单的平铺结构：
 
 ```text
-relaydx-v0.2.2-x86_64-unknown-linux-musl/
+relaydx-v0.2.3-x86_64-unknown-linux-musl/
 ├── relaydx
 ├── relaydx.service
 ├── relaydx.default
@@ -91,7 +91,7 @@ sudo relaydx-update
 安装指定版本：
 
 ```sh
-sudo relaydx-update v0.2.2
+sudo relaydx-update v0.2.3
 ```
 
 如果 GitHub 访问较慢或被拦截，可使用会给 GitHub URL 加前缀的加速镜像，
@@ -99,7 +99,7 @@ sudo relaydx-update v0.2.2
 
 ```sh
 sudo relaydx-update --mirror https://ghfast.top
-sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.2
+sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.3
 ```
 
 也可以写进 `/etc/default/relaydx`：
@@ -441,11 +441,17 @@ DHCPv6 模式。
 镜像到 `-d` 的全局/ULA 地址（点对点 `peer` 地址取 `IFA_LOCAL` 本端 `/128`）会显式携带
 `noprefixroute`（`IFA_F_NOPREFIXROUTE`）与归属协议号 `IFA_PROTO` `169`，且不强制
 `nodad`（保留下游 DAD 冲突检测）：既不覆盖或在停机时误删管理员预设的下游地址，也会在
-`SIGKILL` 异常退出并更换上游前缀重启后自动对账清理旧镜像地址与旧路由。同时通过专属协议号
-`proto 169` 的 `ip -6 rule pref 32765 fwmark 0x524458 oif <downstream> lookup 16900` 在独立策略路由表
-`16900` 中以 `NLM_F_APPEND` 和单调时钟 `RTA_EXPIRES` 剩余寿命维护链路前缀探测路由
+`SIGKILL` 异常退出重启后自动对账清理旧镜像地址、已学习的主表 `proto 169` `/128` 主机路由、表 `16900`/`16901` 探测路由及残留 `proto 169` 策略规则（含之后改为 `--ndp6 off`、仅启用 `-4` 或对调 `-u`/`-d` 接口重启的场景）。同时通过专属协议号
+`proto 169` 的 `ip -6 rule pref 32765 fwmark 0x524458 oif <downstream> lookup 16900|16901` 在独立策略路由表
+`16900`（`--ndp-external6` 接口隔离在表 `16901`）中以 `NLM_F_APPEND` 和单调时钟 `RTA_EXPIRES` 剩余寿命维护链路前缀探测路由
 （`metric 2048`），支持多 `-d` 共存，不污染主表或抢占上游 `metric 600` 及 off-link
 （`L=0`）默认路由，也不会在停机时误删外部路由。
+
+为彻底消除宿主机冷重启后上游网关仍缓存 `-u` MAC 并直接单播发包（不发 NS）导致的等待窗口，`relaydx` 对非 `external` 的 `-d` 接口内置三层自动自愈机制：
+
+1. **数据面入站首包自愈**（未禁用路由学习时）：按已镜像前缀经内核 ACK 原子成对安装 `proto 169` 策略规则 `from all to <prefix>/<plen> iif <upstream> lookup main suppress_prefixlength <plen>` 与 `from all to <prefix>/<plen> iif <upstream> lookup 16900`（按前缀长度由长到短排在优先级 `32510..32763`），在天然保留主表所有更具体路由（已学习 `/128`、短于 `/64` 上游前缀下切分的 `IA_PD` 委托子网、其他本地网桥/隧道子网及更具体的 RFC 4191 `unreachable` 防环路由）的同时，将尚未学到 `/128` 的同前缀上游入站首包引导至 `-d` 触发内核二层 NDP 解析（在主表最佳匹配不是覆盖该前缀的 `unreachable` / `prohibit` / `blackhole` 拒绝路由的单 `-d` 拓扑下首包零丢包自愈；多 `-d` 自动并发扇出探测且不向 `-u` 反向回声探测）。
+2. **控制面下游 `fe80::/64` 邻居 IID 合成预热**：记录 `-d` 上活跃 link-local 邻居的后 64 位接口标识符（IID），在 `/64` 前缀镜像就绪或新增下游 `fe80::` 邻居时自动合成 `prefix64 | iid` 预热探测，在回包到达前提前建立 `/128` 路由。
+3. **运行期下游 `NUD_STALE` 节流保活**：对非 `external` 的 `-d` 接口已学习邻居进入 `NUD_STALE` 时按 10 秒节流间隔（低于 RFC 4861 最小 15 秒随机 `ReachableTime`）触发轻量探测，防止单向流量或空闲期被内核 GC 误回收 `/128` 路由，并在设备真实下线时加速收敛清理。
 
 #### `--dns6 ADDR|local`
 
@@ -519,11 +525,11 @@ DHCPv6 模式。
 
 #### `--ndp-external6 IFACE`
 
-将下游 `-d IFACE` 标记为 NDP 外部接口：仅处理重复地址检测（DAD）与发往本机的流量，不为其他主机代理邻居请求（NS）。可重复。
+将下游 `-d IFACE` 标记为 NDP 外部接口：仅处理重复地址检测（DAD，带标记探测路由隔离在策略表 `16901`）与发往本机的流量，不为 `IFACE` 上的其他主机代理邻居请求（NS）、入站表 `16900` 首包发现、`fe80::` IID 预热或 `NUD_STALE` 保活。可重复。
 
 #### `--no-ndp-route6`
 
-开启 NDP 代理时，不向本机内核路由表写入学习到的 `/128` 邻居路由。
+开启 NDP 代理时，不向本机内核路由表写入学习到的 `/128` 邻居路由，也不安装上游 `iif` 入站发现策略规则（`32510..32763`）。
 
 ### 进程选项
 

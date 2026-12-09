@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "发布版本号 (例如 v0.2.2)"
+        description: "发布版本号 (例如 v0.2.3)"
         required: true
-        default: "v0.2.2"
+        default: "v0.2.3"
       force_build:
         description: "强制云端重新编译打包（默认优先复用已上传的本地制品以节省额度）"
         required: false
@@ -36,20 +36,31 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
       body: ${{ steps.changelog.outputs.body }}
       needs_build: ${{ steps.gate.outputs.needs_build }}
+      needs_docker: ${{ steps.gate.outputs.needs_docker }}
     steps:
+      - &checkout-tools
+        name: Checkout release tools at the workflow revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+
       - name: Checkout target tag
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          path: target
           fetch-depth: 1
           persist-credentials: false
 
       - name: Validate tag format (SemVer)
         id: meta
         shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::Tag '$TAG' 不符合 SemVer（应为 vX.Y.Z 或 vX.Y.Z-pre）"
             exit 1
@@ -65,6 +76,7 @@ jobs:
 
       - name: Verify source version matches Tag
         shell: bash
+        working-directory: target
         run: |
           set -euo pipefail
           VER="${{ steps.meta.outputs.version }}"
@@ -77,6 +89,7 @@ jobs:
       - name: Verify & extract CHANGELOG section
         id: changelog
         shell: bash
+        working-directory: target
         run: |
           set -euo pipefail
           VER="${{ steps.meta.outputs.version }}"
@@ -108,40 +121,25 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           printf '%s\n' "$BODY" > RELEASE_BODY.md
 
-      - name: Check pre-uploaded release assets
+      - name: Check pre-uploaded release assets & GHCR multi-arch manifests
         id: gate
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          FORCE_BUILD: ${{ inputs.force_build || false }}
+          RELEASE_NOTES_FILE: target/RELEASE_BODY.md
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          FORCE="${{ inputs.force_build || false }}"
-          EXPECTED_ASSETS=(
-            "relaydx-${TAG}-x86_64-unknown-linux-musl.tar.gz"
-            "relaydx-${TAG}-aarch64-unknown-linux-musl.tar.gz"
-          )
-
-          EXISTING="$(gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null || true)"
-          ALL_PRESENT=true
-          for asset in "${EXPECTED_ASSETS[@]}"; do
-            if ! grep -qxF "$asset" <<< "$EXISTING"; then
-              ALL_PRESENT=false
-              break
-            fi
-          done
-
-          if [ "$FORCE" != "true" ] && [ "$ALL_PRESENT" = "true" ]; then
-            echo "检测到 $TAG 全量制品已存在，直接同步 CHANGELOG Release Notes，跳过云端编译以节省额度"
-            gh release edit "$TAG" \
-              --title "relaydx $TAG" \
-              --notes-file RELEASE_BODY.md \
-              --prerelease="${{ steps.meta.outputs.prerelease }}"
-            echo "needs_build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "needs_build=true" >> "$GITHUB_OUTPUT"
-          fi
+          # Requires both .tar.gz and .tar.gz.sha256 for x86_64 & aarch64,
+          # verifies SHA256 digests and archive contents before skipping build,
+          # and independently checks GHCR linux/amd64 + linux/arm64 manifests.
+          ./scripts/release-gate.sh check
 
   # 阶段 1: 多架构 Linux musl 纯静态二进制编译打包（纯 Linux 守护进程，剔除 macOS/Windows）
   build-binaries:
@@ -164,7 +162,7 @@ jobs:
       - name: Checkout target tag
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.validate-release.outputs.tag }}
+          ref: refs/tags/${{ needs.validate-release.outputs.tag }}
           fetch-depth: 1
           persist-credentials: false
 
@@ -290,37 +288,59 @@ jobs:
   docker:
     name: Publish Multi-arch Docker Image to GHCR
     needs: [validate-release, build-binaries]
-    if: needs.validate-release.outputs.needs_build == 'true'
+    if: >-
+      !cancelled() &&
+      needs.validate-release.result == 'success' &&
+      needs.validate-release.outputs.needs_docker == 'true' &&
+      (
+        (needs.validate-release.outputs.needs_build == 'true' && needs.build-binaries.result == 'success') ||
+        (needs.validate-release.outputs.needs_build == 'false' && needs.build-binaries.result == 'skipped')
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - *checkout-tools
       - name: Checkout Dockerfile.release
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.validate-release.outputs.tag }}
+          ref: refs/tags/${{ needs.validate-release.outputs.tag }}
+          path: target
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Download Linux amd64 & arm64 packages
+      - name: Download built Linux amd64 & arm64 package artifacts
+        if: needs.validate-release.outputs.needs_build == 'true'
         uses: actions/download-artifact@v8
         with:
           path: linux-pkgs
           pattern: package-linux-*
           merge-multiple: true
 
-      - name: Unpack multi-arch static binaries
+      - name: Download verified Linux amd64 & arm64 packages from GitHub Release
+        if: needs.validate-release.outputs.needs_build == 'false'
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate-release.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${{ needs.validate-release.outputs.tag }}"
-          mkdir -p docker-bin/amd64 docker-bin/arm64
-          tar -xzf "linux-pkgs/relaydx-${TAG}-x86_64-unknown-linux-musl.tar.gz" \
-            --strip-components=1 -C docker-bin/amd64 \
-            "relaydx-${TAG}-x86_64-unknown-linux-musl/relaydx"
-          tar -xzf "linux-pkgs/relaydx-${TAG}-aarch64-unknown-linux-musl.tar.gz" \
-            --strip-components=1 -C docker-bin/arm64 \
-            "relaydx-${TAG}-aarch64-unknown-linux-musl/relaydx"
-          chmod 0755 docker-bin/amd64/relaydx docker-bin/arm64/relaydx
+          mkdir -p linux-pkgs
+          gh release download "$TAG" \
+            --dir linux-pkgs \
+            --pattern "relaydx-${TAG}-x86_64-unknown-linux-musl.tar.gz" \
+            --pattern "relaydx-${TAG}-x86_64-unknown-linux-musl.tar.gz.sha256" \
+            --pattern "relaydx-${TAG}-aarch64-unknown-linux-musl.tar.gz" \
+            --pattern "relaydx-${TAG}-aarch64-unknown-linux-musl.tar.gz.sha256"
+
+      - name: Verify SHA256 checksums & unpack multi-arch static binaries
+        shell: bash
+        env:
+          TAG: ${{ needs.validate-release.outputs.tag }}
+          VERSION: ${{ needs.validate-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./scripts/release-gate.sh unpack-docker linux-pkgs target/docker-bin
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -342,14 +362,13 @@ jobs:
           tags: |
             type=raw,value=${{ needs.validate-release.outputs.tag }}
             type=semver,pattern={{version}},value=${{ needs.validate-release.outputs.tag }}
-            type=raw,value=latest,enable=${{ needs.validate-release.outputs.prerelease != 'true' }}
 
       - name: Build and push multi-arch image
         id: push
         uses: docker/build-push-action@v7
         with:
-          context: .
-          file: Dockerfile.release
+          context: target
+          file: target/Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: true
           provenance: false
@@ -373,3 +392,50 @@ jobs:
             echo "- Digest: \`${DIGEST}\`"
             echo "- Platforms: \`linux/amd64\`, \`linux/arm64\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  promote-latest:
+    name: Promote the highest stable version to latest
+    needs: [validate-release, docker]
+    if: >-
+      !cancelled() && needs.validate-release.result == 'success' &&
+      needs.validate-release.outputs.prerelease == 'false' &&
+      (needs.docker.result == 'success' ||
+       (needs.docker.result == 'skipped' && needs.validate-release.outputs.needs_docker == 'false'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: relaydx-ghcr-latest
+      cancel-in-progress: false
+    steps:
+      - *checkout-tools
+      - name: Check current repository tags before moving latest
+        id: latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          eligible=$(gh api --paginate "repos/$GH_REPO/tags?per_page=100" --jq '.[].name' |
+            ./scripts/release-gate.sh latest-eligible "$TAG")
+          echo "eligible=$eligible" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        if: steps.latest.outputs.eligible == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Point latest at the published multi-arch index
+        if: steps.latest.outputs.eligible == 'true'
+        shell: bash
+        env:
+          OWNER: ${{ github.repository_owner }}
+          TAG: ${{ needs.validate-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${OWNER,,}/relaydx"
+          docker buildx imagetools create --tag "$image:latest" "$image:$TAG"

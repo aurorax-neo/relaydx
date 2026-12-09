@@ -732,6 +732,8 @@ static int start_relay_runtime(const struct string_list *gateways,
 				init_dhcpv6_relay(&relaydx_config) ||
 				init_ndp_proxy(&relaydx_config))
 			goto error;
+	} else {
+		relayd_cleanup_stale_ndp_state(&relaydx_config);
 	}
 
 	runtime_active = true;

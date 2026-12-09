@@ -14,6 +14,8 @@
 #include "relaydx.h"
 
 #define MAX_TRACKED_MASTER_V6 32
+#define RELAYDX_IFA_PROTO 11
+#define RTPROT_RELAYDX 169U
 
 struct tracked_v6_addr {
 	uint32_t ifindex;
@@ -231,6 +233,8 @@ static bool compute_addr_fingerprint(struct addr_fingerprint *out)
 				}
 			} else if (ifa->ifa_family == AF_INET6) {
 				const struct in6_addr *addr6 = NULL;
+				const struct in6_addr *local6 = NULL;
+				uint8_t addr_proto = 0;
 
 				if (!config_ipv6_enabled(watch_config) ||
 						(ifa->ifa_flags & (IFA_F_DADFAILED | IFA_F_TENTATIVE)))
@@ -238,12 +242,18 @@ static bool compute_addr_fingerprint(struct addr_fingerprint *out)
 				for (rta = IFA_RTA(ifa); RTA_OK(rta, alen);
 						rta = RTA_NEXT(rta, alen)) {
 					if (rta->rta_type == IFA_ADDRESS &&
-							RTA_PAYLOAD(rta) >= sizeof(*addr6)) {
+							RTA_PAYLOAD(rta) >= sizeof(*addr6))
 						addr6 = RTA_DATA(rta);
-						break;
-					}
+					else if (rta->rta_type == IFA_LOCAL &&
+							RTA_PAYLOAD(rta) >= sizeof(*local6))
+						local6 = RTA_DATA(rta);
+					else if (rta->rta_type == RELAYDX_IFA_PROTO &&
+							RTA_PAYLOAD(rta) >= sizeof(addr_proto))
+						addr_proto = *(const uint8_t *)RTA_DATA(rta);
 				}
-				if (!addr6)
+				if (local6)
+					addr6 = local6;
+				if (!addr6 || addr_proto == RTPROT_RELAYDX)
 					continue;
 				if (IN6_IS_ADDR_LINKLOCAL(addr6)) {
 					if (interface_needs_ipv6_linklocal(watch_config,

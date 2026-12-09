@@ -28,5 +28,7 @@ struct ndp_neighbor {
 	struct in6_addr addr;
 	uint8_t len;
 	bool static_entry;
+	bool probed;
 	time_t timeout;
+	time_t last_probe;
 };
