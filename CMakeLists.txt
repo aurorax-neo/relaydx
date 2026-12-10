@@ -28,6 +28,7 @@ set(RELAYDX_NETWORK_TESTING OFF CACHE BOOL
 set(RELAYDX_COMMON_SOURCES
     src/main.c
     src/core.c
+    src/log.c
     src/link.c
     src/dns.c
     src/libubox/uloop.c
@@ -80,6 +81,11 @@ if(RELAYDX_BUILD_EXECUTABLE)
         add_test(NAME relaydx_help COMMAND relaydx --help)
         set_tests_properties(relaydx_help PROPERTIES
             PASS_REGULAR_EXPRESSION "Usage:.*relaydx"
+        )
+        add_test(NAME relaydx_log_e2e
+            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/log-e2e.sh)
+        set_tests_properties(relaydx_log_e2e PROPERTIES
+            ENVIRONMENT "RELAYDX_BIN=$<TARGET_FILE:relaydx>"
         )
         add_test(NAME relaydx_update_e2e
             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/update-e2e.sh)

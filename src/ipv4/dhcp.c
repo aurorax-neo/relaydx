@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 
+#define RDX_LOG_SUBSYS RDX_SUBSYS_DHCP4
 #include "relaydx.h"
 
 struct ip_packet {
@@ -162,7 +163,7 @@ parse_dhcp_options(struct relayd_host *host, struct dhcp_header *dhcp, int len)
 
 		switch (code) {
 		case DHCP_OPTION_ROUTER:
-			DPRINTF(2, "Found a DHCP router option, len=%u\n",
+			rdx_debug("Found DHCPv4 router option (len=%u)",
 					option_len);
 			if (option_len < 4 || option_data[0] == 0 ||
 					option_data[0] == 127 || option_data[0] >= 224)
@@ -173,11 +174,11 @@ parse_dhcp_options(struct relayd_host *host, struct dhcp_header *dhcp, int len)
 				relayd_add_pending_route(option_data, dest, 0, 10000);
 			break;
 		case DHCP_OPTION_ROUTES:
-			DPRINTF(2, "Found a DHCP static routes option, len=%u\n",
+			rdx_debug("Found DHCPv4 static routes option (len=%u)",
 					option_len);
 			break;
 		default:
-			DPRINTF(3, "Skipping unknown DHCP option %02x\n", code);
+			rdx_trace("Skipping unknown DHCPv4 option 0x%02x", code);
 			break;
 		}
 	}
@@ -242,7 +243,8 @@ bool relayd_handle_dhcp_packet(struct relayd_interface *rif, void *data, int len
 			parse_dhcp_options(host, dhcp, udplen - sizeof(struct udphdr));
 	}
 
-	DPRINTF(2, "%s: handling DHCP %s\n", rif->ifname, (dhcp->op == 1 ? "request" : "response"));
+	rdx_trace("%s: handling DHCPv4 %s", rif->ifname,
+			(dhcp->op == 1 ? "request" : "response"));
 
 	dhcp->flags |= htons(DHCP_FLAG_BROADCAST);
 

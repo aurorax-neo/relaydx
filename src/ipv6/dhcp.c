@@ -18,6 +18,7 @@
 #include <stddef.h>
 #include <sys/timerfd.h>
 
+#define RDX_LOG_SUBSYS RDX_SUBSYS_DHCP6
 #include "relaydx.h"
 #include "dhcp.h"
 
@@ -52,7 +53,7 @@ int init_dhcpv6_relay(const struct relayd_config *relayd_config)
 		return 0;
 
 	if ((dhcpv6_event.socket = create_socket(DHCPV6_SERVER_PORT)) < 0) {
-		syslog(LOG_ERR, "Failed to open DHCPv6 server socket: %s",
+		rdx_err("Failed to open DHCPv6 server socket: %s",
 				strerror(errno));
 		return -1;
 	}
@@ -199,7 +200,8 @@ static void handle_client_request(void *addr, void *data, size_t len,
 	if (!iface || iface == &config->master || len < sizeof(*hdr))
 		return;
 
-	syslog(LOG_NOTICE, "Got DHCPv6 request");
+	rdx_trace("Got DHCPv6 request (type=%u) on %s",
+			hdr->msg_type, iface->ifname);
 
 	// Construct reply message
 	struct __attribute__((packed)) {
@@ -335,7 +337,7 @@ static void relay_server_response(uint8_t *data, size_t len)
 	struct sockaddr_in6 target = {AF_INET6, htons(DHCPV6_CLIENT_PORT),
 		0, IN6ADDR_ANY_INIT, 0};
 
-	syslog(LOG_NOTICE, "Got a DHCPv6-reply");
+	rdx_trace("Got a DHCPv6-reply on %s", config->master.ifname);
 
 	int otype, olen;
 	uint8_t *odata, *end = data + len;
@@ -422,7 +424,8 @@ static void relay_client_request(struct sockaddr_in6 *source,
 			h->msg_type == DHCPV6_MSG_ADVERTISE)
 		return; // Invalid message types for client
 
-	syslog(LOG_NOTICE, "Got a DHCPv6-request");
+	rdx_trace("Got a DHCPv6-request (type=%u) on %s",
+			h->msg_type, iface->ifname);
 
 	// Construct our forwarding envelope
 	struct dhcpv6_relay_forward_envelope hdr = {

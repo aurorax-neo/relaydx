@@ -14,6 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#define RDX_LOG_SUBSYS RDX_SUBSYS_CORE
 #include "relaydx.h"
 
 struct relayd_config relaydx_config;
@@ -57,6 +58,7 @@ enum {
 	OPT_NDP_PREFIX6,
 	OPT_NDP_EXTERNAL6,
 	OPT_NO_NDP_ROUTE6,
+	OPT_LOG_LEVEL,
 	OPT_DAEMON,
 	OPT_NO_WATCH,
 	OPT_NO_SYSCTL,
@@ -115,6 +117,7 @@ static const struct option long_options[] = {
 	{"ndp-external6", required_argument, NULL, OPT_NDP_EXTERNAL6},
 	{"no-ndp-route6", no_argument, NULL, OPT_NO_NDP_ROUTE6},
 	{"verbose", no_argument, NULL, 'v'},
+	{"log-level", required_argument, NULL, OPT_LOG_LEVEL},
 	{"daemon", no_argument, NULL, OPT_DAEMON},
 	{"pidfile", required_argument, NULL, 'p'},
 	{"no-watch", no_argument, NULL, OPT_NO_WATCH},
@@ -168,7 +171,8 @@ static int usage(const char *name, int status)
 		"      --ndp-external6 IFACE    Answer DAD only (no host NDP proxy) on -d IFACE\n"
 		"      --no-ndp-route6          Disable learning local /128 routes from NDP\n\n"
 		"Process options:\n"
-		"  -v, --verbose                Increase logging verbosity (repeatable)\n"
+		"  -v, --verbose                Increase logging verbosity (-v debug, -vv trace)\n"
+		"      --log-level SPEC         Log level (error|warn|info|debug|trace[,SUBSYS=LEVEL...])\n"
 		"      --daemon                 Run in the background\n"
 		"  -p, --pidfile FILE           PID file for --daemon (default: /var/run/relaydx.pid)\n"
 		"      --no-watch               Exit instead of waiting/reloading on link changes\n"
@@ -387,15 +391,17 @@ static int set_mode(bool *enabled, bool *server, const char *mode)
 	return 0;
 }
 
-static void stop_signal_cb(_unused struct uloop_signal *sig)
+static void stop_signal_cb(struct uloop_signal *sig)
 {
 	terminate_requested = 1;
+	rdx_info("Stopping relaydx (signal %d)", sig->signo);
 	uloop_end();
 }
 
 static void reload_signal_cb(_unused struct uloop_signal *sig)
 {
 	reload_requested = true;
+	rdx_info("SIGHUP received; reloading relay runtime");
 	uloop_end();
 }
 
@@ -446,6 +452,7 @@ static void reload_debounce_handler(_unused struct uloop_timeout *timeout)
 	reload_debounce_origin_ms = 0;
 	if (!runtime_active || !relayd_link_watch_addr_changed())
 		return;
+	rdx_info("Reloading relay runtime after address change");
 	reload_requested = true;
 	uloop_end();
 }
@@ -465,6 +472,8 @@ static void link_event_handler(bool available, bool address_change,
 		return;
 	}
 	if (!available) {
+		if (!address_change)
+			rdx_info("Watched interface link down; resetting relay runtime");
 		uloop_timeout_cancel(&reload_debounce_timer);
 		reload_debounce_origin_ms = 0;
 		reload_requested = true;
@@ -675,6 +684,7 @@ static void stop_relay_runtime(void)
 		runtime_ipv4_started = false;
 	}
 	cleanup_interfaces();
+	rdx_log_flush_ratelimited();
 }
 
 static int start_relay_runtime(const struct string_list *gateways,
@@ -688,8 +698,7 @@ static int start_relay_runtime(const struct string_list *gateways,
 		return -1;
 	if (setup_forwarding &&
 			enable_kernel_forwarding(failed_sysctl, sizeof(failed_sysctl)) < 0) {
-		syslog(LOG_ERR,
-				"Unable to configure kernel IP forwarding (%s): %s "
+		rdx_err("Unable to configure kernel IP forwarding (%s): %s "
 				"(configure sysctls on the host and pass --no-sysctl "
 				"if /proc/sys is read-only)",
 				failed_sysctl[0] ? failed_sysctl : "/proc/sys/net",
@@ -720,12 +729,12 @@ static int start_relay_runtime(const struct string_list *gateways,
 			relaydx_config.enable_ndp_relay) {
 		runtime_ipv6_attempted = true;
 		if (relaydx_config.slavecount < 1) {
-			syslog(LOG_ERR, "IPv6 requires at least one downstream interface");
+			rdx_err("IPv6 requires at least one downstream interface");
 			goto error;
 		}
 		if (relaydx_config.enable_ndp_relay &&
 				relaydx_config.master.ifindex == 0) {
-			syslog(LOG_ERR, "NDP relay requires an upstream interface");
+			rdx_err("NDP relay requires an upstream interface");
 			goto error;
 		}
 		if (init_router_discovery_relay(&relaydx_config) ||
@@ -738,7 +747,7 @@ static int start_relay_runtime(const struct string_list *gateways,
 
 	runtime_active = true;
 	relaydx_notify("READY=1");
-	syslog(LOG_NOTICE, "Relay active on %zu interfaces", total_ifaces);
+	rdx_info("Relay active on %zu interfaces", total_ifaces);
 	return 0;
 
 error:
@@ -780,10 +789,10 @@ int main(int argc, char **argv)
 	bool link_watch_started = false;
 	bool watch_interfaces = true;
 	bool setup_forwarding = true;
-	int verbosity = 0;
 	int status = 1;
 	int option;
 
+	rdx_log_reset_config();
 	memset(&relaydx_config, 0, sizeof(relaydx_config));
 	relaydx_config.parse_dhcp4 = true;
 	relaydx_config.host_timeout4 = 30;
@@ -997,7 +1006,18 @@ int main(int argc, char **argv)
 		case OPT_NO_NDP_ROUTE6:
 			no_ndp_route6 = true;
 			break;
-		case 'v': verbosity++; break;
+		case 'v':
+			rdx_log_bump_verbosity();
+			break;
+		case OPT_LOG_LEVEL: {
+			char errbuf[256];
+
+			if (rdx_log_apply_spec(optarg, errbuf, sizeof(errbuf)) < 0) {
+				fprintf(stderr, "relaydx: %s\n", errbuf);
+				goto out;
+			}
+			break;
+		}
 		case OPT_DAEMON: daemonize = true; break;
 		case 'p': pidfile = optarg; break;
 		case OPT_NO_WATCH: watch_interfaces = false; break;
@@ -1207,22 +1227,18 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
-	openlog("relaydx", LOG_PERROR | LOG_PID, LOG_DAEMON);
-	if (verbosity == 0)
-		setlogmask(LOG_UPTO(LOG_WARNING));
-	else if (verbosity == 1)
-		setlogmask(LOG_UPTO(LOG_INFO));
-	debug = verbosity;
+	rdx_log_init();
 
 	if (uloop_init() < 0) {
-		perror("relaydx: uloop initialization failed");
+		rdx_err("uloop initialization failed: %s", strerror(errno));
 		status = 2;
-		goto out;
+		goto runtime_out;
 	}
 	uloop_started = true;
+	rdx_log_enable_timers(true);
 	setup_watchdog();
 	if (relayd_core_init() < 0) {
-		perror("relaydx: initialization failed");
+		rdx_err("Core initialization failed: %s", strerror(errno));
 		status = 2;
 		goto runtime_out;
 	}
@@ -1230,7 +1246,7 @@ int main(int argc, char **argv)
 		if (relayd_link_watch_init(watched_names, total_ifaces,
 				&relaydx_config, effective_master,
 				link_event_handler, NULL) < 0) {
-			syslog(LOG_ERR, "Unable to initialize interface monitor: %s",
+			rdx_err("Unable to initialize interface monitor: %s",
 					strerror(errno));
 			status = 2;
 			goto runtime_out;
@@ -1240,9 +1256,12 @@ int main(int argc, char **argv)
 
 	if (daemonize) {
 		FILE *pid;
-		if (daemon(0, 0) < 0)
+		if (daemon(0, 0) < 0) {
+			rdx_err("Failed to daemonize: %s", strerror(errno));
+			status = 2;
 			goto runtime_out;
-		openlog("relaydx", LOG_PID, LOG_DAEMON);
+		}
+		rdx_log_enter_daemon();
 		daemon_started = true;
 		pid = fopen(pidfile, "w");
 		if (pid) {
@@ -1266,15 +1285,16 @@ int main(int argc, char **argv)
 					total_ifaces, &relaydx_config, effective_master,
 					unavailable, sizeof(unavailable))) {
 				if (strcmp(unavailable, reported_unavailable)) {
-					syslog(LOG_WARNING, "Waiting for interface %s",
-							unavailable);
+					rdx_log_at(RDX_SUBSYS_LINK, RDX_LOG_WARN,
+							"Waiting for interface %s", unavailable);
 					snprintf(reported_unavailable,
 							sizeof(reported_unavailable), "%s", unavailable);
 					waiting_since_ms = monotonic_ms();
 				}
 				if (!dad_hint_logged && strstr(unavailable, "link-local") &&
 						monotonic_ms() - waiting_since_ms > 30000) {
-					syslog(LOG_WARNING, "Still no usable IPv6 link-local address "
+					rdx_log_at(RDX_SUBSYS_LINK, RDX_LOG_WARN,
+							"Still no usable IPv6 link-local address "
 							"after 30 s on %s: check net.ipv6.conf.<iface>."
 							"disable_ipv6 / addr_gen_mode, or a duplicate MAC "
 							"address (DAD failure)", unavailable);
@@ -1287,7 +1307,8 @@ int main(int argc, char **argv)
 			dad_hint_logged = false;
 
 			if (reported_unavailable[0]) {
-				syslog(LOG_NOTICE, "All relay interfaces are available");
+				rdx_log_at(RDX_SUBSYS_LINK, RDX_LOG_INFO,
+						"All relay interfaces are available");
 				reported_unavailable[0] = '\0';
 			}
 			if (start_relay_runtime(&gateways, &routes,
@@ -1311,7 +1332,7 @@ int main(int argc, char **argv)
 				goto runtime_out;
 			}
 			if (!reload_requested) {
-				syslog(LOG_WARNING, "Relay loop stopped; retrying interfaces");
+				rdx_warn("Relay loop stopped; retrying interfaces");
 				wait_for_interface_event();
 			}
 		}
@@ -1330,6 +1351,7 @@ runtime_out:
 		relayd_link_watch_done();
 	relayd_core_done();
 	if (uloop_started) {
+		rdx_log_enable_timers(false);
 		uloop_signal_delete(&sig_hup);
 		uloop_signal_delete(&sig_int);
 		uloop_signal_delete(&sig_term);
@@ -1340,6 +1362,7 @@ runtime_out:
 		;
 	if (daemon_started)
 		unlink(pidfile);
+	rdx_log_close();
 out:
 	free(watched_names);
 	for (size_t i = 0; i < downstream_count; ++i)

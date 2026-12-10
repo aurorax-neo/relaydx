@@ -39,7 +39,7 @@ Official release binaries are fully static musl builds, so they do not require
 a particular glibc version. For x86-64 Linux, download and install with:
 
 ```sh
-VERSION=v0.2.3
+VERSION=v0.2.4
 TARGET=x86_64-unknown-linux-musl
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz.sha256"
@@ -60,7 +60,7 @@ TARGET=aarch64-unknown-linux-musl
 Each archive has one top-level directory with a flat layout:
 
 ```text
-relaydx-v0.2.3-x86_64-unknown-linux-musl/
+relaydx-v0.2.4-x86_64-unknown-linux-musl/
 ├── relaydx
 ├── relaydx.service
 ├── relaydx.default
@@ -93,7 +93,7 @@ sudo relaydx-update
 Install a specific release:
 
 ```sh
-sudo relaydx-update v0.2.3
+sudo relaydx-update v0.2.4
 ```
 
 If GitHub is slow or blocked, use a download mirror that prefixes GitHub URLs,
@@ -101,7 +101,7 @@ such as `https://ghfast.top`:
 
 ```sh
 sudo relaydx-update --mirror https://ghfast.top
-sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.3
+sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.4
 ```
 
 The same variable can be stored in `/etc/default/relaydx`:
@@ -645,15 +645,60 @@ the local kernel routing table or upstream `iif` discovery rules (`32510..32763`
 
 #### `-v`, `--verbose`
 
-Increase logging verbosity. Repeatable (`-v`, `-vv`, …).
+Increase the global base log level. Repeatable:
 
-| Count | syslog mask | `DPRINTF` |
-|-------|-------------|-----------|
-| none | up to `LOG_WARNING` | off |
-| `-v` | up to `LOG_INFO` | level 1 |
-| `-vv` and more | all levels | matching debug level |
+| Option | Effective global level | What is logged |
+|--------|------------------------|----------------|
+| *(default)* | `info` | Errors, warnings, and low-frequency lifecycle/state changes (startup `Relay active`, reload/stop, interface availability, NDP downstream address mirror add/remove, RA stale prefix/route/RDNSS deprecation, DHCPv6 `IA_NA`/`IA_PD` lease assign/release/expiry) |
+| `-v` | `debug` | Adds neighbor learning/expiry (`Learned`/`Forgot`, IPv4 host & ARP cache import, IPv4 route updates, DHCPv4 router option parsing, RS transmission) |
+| `-vv` (or more) | `trace` | Adds per-packet ARP, NDP (`Got a NS`), RA (`Got a RA`), and DHCPv4/DHCPv6 (`Got DHCPv6 request`) traffic |
 
-Logs go to syslog (`relaydx`, `LOG_DAEMON`), and also stderr in foreground mode.
+> Note: Compared to `0.2.3` and earlier, default runs now emit low-frequency `info` lifecycle logs (use `--log-level warn` for warning/error-only output), and high-volume per-packet logs (`Got a NS`, `Got a RA`, `Got DHCPv6 request`) moved from `-v` (`debug`) to `-vv` (`trace`).
+
+#### `--log-level SPEC`
+
+Set the global log level and/or override specific subsystems using a
+comma-separated specification (`LEVEL` or `TARGET=LEVEL`, evaluated
+left-to-right; repeatable):
+
+- **Levels**: `error`, `warn` (or `warning`), `info`, `debug`, `trace`.
+- **Subsystems**: `core`, `link`, `arp4`, `dhcp4`, `route4`, `ra6`, `dhcp6`,
+  `ia6`, `ndp6`.
+- **Group aliases**: `ipv4` (`arp4,dhcp4,route4`), `ipv6`
+  (`ra6,dhcp6,ia6,ndp6`), `all`.
+- **Precedence**: Options are evaluated left-to-right across `-v` and
+  `--log-level`. A bare `LEVEL` or `all=LEVEL` updates the global base level
+  and clears any earlier per-subsystem overrides (so place global base levels
+  before `SUBSYS=LEVEL` items), whereas `-v` raises the global base level
+  (`< debug` → `debug`, `>= debug` → `trace`) without clearing explicit
+  `SUBSYS=LEVEL` overrides.
+
+Examples:
+
+```sh
+--log-level warn                        # quiet mode: warnings and errors only
+--log-level info,ndp6=debug             # default info, plus NDP neighbor learning
+--log-level warn,ipv6=info,ndp6=trace   # trace NDP packets without other chatter
+```
+
+`relaydx` automatically selects a single output channel to avoid duplicate
+lines or wasted container syscalls:
+
+- **Interactive terminal / Docker container / redirected file**: timestamped
+  lines on `stderr` (`2026-12-10 09:20:00.123 [INFO][ndp6] ...`), without
+  opening `/dev/log`.
+- **systemd foreground service** (`STDERR` matching `JOURNAL_STREAM`):
+  kernel/journal priority prefixes on `stderr` (`<6>[INFO][ndp6] ...`) so
+  `journalctl -p` filtering works natively without `LOG_PERROR` duplication.
+- **`--daemon`**: `syslog` (`relaydx`, `LOG_DAEMON`) after backgrounding.
+
+All log writes are strictly non-blocking so a flow-controlled terminal (`Ctrl-S`
+/ `XOFF`), full pipe, or wedged `/dev/log` receiver can never stall packet
+forwarding. Messages that cannot be written immediately are dropped and counted;
+once the output sink accepts writes again, `relaydx` terminates any interrupted
+partial line with a newline and emits `[WARN][core] Dropped N log message(s)
+(output sink busy or unavailable)` (elevated to `[ERROR]` if any `error`-level
+message was dropped).
 
 #### `--daemon`
 

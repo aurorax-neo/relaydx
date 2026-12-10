@@ -21,6 +21,7 @@ D() { ip netns exec nsdown "$@"; }
 D2() { ip netns exec nsdown2 "$@"; }
 
 cleanup() {
+  [ ! -f "$WORK/rdx-daemon.pid" ] || kill -TERM "$(cat "$WORK/rdx-daemon.pid")" 2>/dev/null || true
   [ -z "$sniff_pid" ] || kill -TERM "$sniff_pid" 2>/dev/null || true
   [ -z "$p" ] || kill -TERM "$p" 2>/dev/null || true
   [ -z "$p" ] || wait "$p" 2>/dev/null || true
@@ -2213,4 +2214,1153 @@ assert_output_lacks "proto 169" R ip -6 rule show
 assert_output_lacks "proto 169" R ip -6 route show table 16900
 
 echo "[PASS] 10. Cold-reboot 3-layer NDP self-healing (IID pre-warm, 0-drop iif 16900, STALE keepalive & external isolation) verified"
+
+# ---------------------------------------- 11. Unified logging levels, subsystem filters & single-channel sinks
+R ip -6 addr flush dev rdx0 scope global
+R ip -6 addr flush dev rdx1 scope global
+U ip -6 addr flush dev up0 scope global
+D ip -6 addr flush dev down0 scope global
+R ip -6 neigh flush all
+U ip -6 neigh flush all
+D ip -6 neigh flush all
+
+R ip -6 addr add 2001:db8:a700::1/64 dev rdx0 nodad
+U ip -6 addr add 2001:db8:a700::100/64 dev up0 nodad
+D ip -6 addr add 2001:db8:a700::22/64 dev down0 nodad
+D ip -6 route replace default via 2001:db8:a700::1 dev down0
+
+rdx1_a700_ready() {
+    local out
+    out="$(R ip -6 addr show dev rdx1 scope global)"
+    grep -q "2001:db8:a700::1/64" <<<"$out" && ! grep -q "tentative" <<<"$out"
+}
+
+# 11a) Default log level (info, no -v): lifecycle & mirror events present with
+# timestamp + [INFO][subsys]; steady-state traffic emits 0 [DEBUG] / [TRACE].
+LOG21A="$WORK/relay21a.log"
+JOURNAL_STREAM="" nsenter --net=/run/netns/nsrelay "$BIN" -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG21A" 2>&1 &
+p=$!
+relay21a_active() {
+    [ "$(grep -c "\[INFO\]\[core\] Relay active on 2 interfaces" "$LOG21A" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay21a_active 1
+wait_for 5 rdx1_a700_ready
+grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} \[INFO\]\[core\] Relay active on 2 interfaces$' "$LOG21A" || \
+    fail "missing timestamped [INFO][core] startup line"
+grep -q "\[INFO\]\[ndp6\] Mirrored 2001:db8:a700::1/64 onto rdx1" "$LOG21A" || \
+    fail "missing [INFO][ndp6] Mirrored log at default info level"
+
+D ping -6 -c 2 -W 2 2001:db8:a700::100 >/dev/null || fail "11a ping failed"
+assert_not grep -q "\[DEBUG\]" "$LOG21A"
+assert_not grep -q "\[TRACE\]" "$LOG21A"
+assert_not grep -q "Got a NS" "$LOG21A"
+assert_not grep -q "Learned about" "$LOG21A"
+
+kill -TERM "$p"
+wait "$p"
+p=""
+grep -q "\[INFO\]\[core\] Stopping relaydx" "$LOG21A" || \
+    fail "missing [INFO][core] shutdown log"
+
+# 11b) Subsystem override (--log-level warn,ndp6=trace): suppresses [INFO] on
+# core while emitting [TRACE][ndp6] NS logs; rate-limiter flushes suppressed
+# warnings on exit.
+R ip -6 neigh flush all
+U ip -6 neigh flush all
+D ip -6 neigh flush all
+LOG21B="$WORK/relay21b.log"
+JOURNAL_STREAM="" nsenter --net=/run/netns/nsrelay "$BIN" \
+    --log-level warn,ndp6=trace -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG21B" 2>&1 &
+p=$!
+wait_for 5 rdx1_a700_ready
+D ping -6 -c 1 -W 2 2001:db8:a700::100 >/dev/null || fail "11b ping failed"
+ns21b_logged() {
+    grep -q "\[TRACE\]\[ndp6\] Got a NS for" "$LOG21B" 2>/dev/null
+}
+wait_for 3 ns21b_logged
+assert_not grep -q "\[INFO\]\[core\]" "$LOG21B"
+assert_not grep -q "\[DEBUG\]\[ra6\]" "$LOG21B"
+assert_not grep -q "\[TRACE\]\[ra6\]" "$LOG21B"
+grep -q "\[INFO\]\[ndp6\] Mirrored 2001:db8:a700::1/64 onto rdx1" "$LOG21B" || \
+    fail "missing [INFO][ndp6] when ndp6=trace"
+grep -q "\[DEBUG\]\[ndp6\] Learned about" "$LOG21B" || \
+    fail "missing [DEBUG][ndp6] when ndp6=trace"
+
+# Synchronized repeated rule-del self-heal bursts across two /64 prefixes share
+# the "ndp-master-rule-loop" rate-limit key: burst 1 emits [WARN][ndp6], burst 2
+# within 5s is suppressed, and the uloop rate-limit timer MUST proactively flush
+# "suppressed 1 repeated messages" after the 5s window WITHOUT waiting for
+# reload or SIGTERM.
+R ip -6 addr add 2001:db8:a701::1/64 dev rdx0 nodad
+a700_lookup_present() {
+    output_has "32637:.*to 2001:db8:a700::/64 iif rdx0 lookup 16900 proto 169" R ip -6 rule show
+}
+a701_lookup_present() {
+    output_has "32637:.*to 2001:db8:a701::/64 iif rdx0 lookup 16900 proto 169" R ip -6 rule show
+}
+wait_for 3 a700_lookup_present
+wait_for 3 a701_lookup_present
+for _ in 1 2 3 4; do
+    wait_for 3 a700_lookup_present
+    R ip -6 rule del pref 32637 to 2001:db8:a700::/64 iif rdx0 lookup 16900
+done
+for _ in 1 2 3 4; do
+    wait_for 3 a701_lookup_present
+    R ip -6 rule del pref 32637 to 2001:db8:a701::/64 iif rdx0 lookup 16900
+done
+grep -q "\[WARN\]\[ndp6\] Repeated deletion of IPv6 NDP ingress rule" "$LOG21B" || \
+    fail "missing rate-limited [WARN][ndp6] message"
+suppressed21b_flushed() {
+    grep -Eq "\[WARN\]\[ndp6\] ndp-master-rule-loop: suppressed [1-9][0-9]* repeated messages" "$LOG21B" 2>/dev/null
+}
+wait_for 7 suppressed21b_flushed || \
+    fail "rate-limit suppression summary was not proactively flushed by timer while idle"
+kill -0 "$p" || fail "relaydx exited unexpectedly during proactive rate-limit timer test"
+R ip -6 addr del 2001:db8:a701::1/64 dev rdx0 2>/dev/null || true
+kill -TERM "$p"
+wait "$p"
+p=""
+[ "$(grep -c "ndp-master-rule-loop: suppressed" "$LOG21B" || true)" -eq 1 ] || \
+    fail "expected exactly 1 flushed rate-limit summary (no duplicate flush on shutdown)"
+
+# 11b-2) Left-to-right --log-level + -v transitions:
+#   - "--log-level trace -v" must stay at trace (not downgrade to debug)
+#   - "-v --log-level warn -v" must advance warn -> debug (not jump to trace)
+R ip -6 neigh flush all
+U ip -6 neigh flush all
+D ip -6 neigh flush all
+LOG21B2="$WORK/relay21b2.log"
+JOURNAL_STREAM="" nsenter --net=/run/netns/nsrelay "$BIN" \
+    --log-level trace -v -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG21B2" 2>&1 &
+p=$!
+wait_for 5 rdx1_a700_ready
+D ping -6 -c 1 -W 2 2001:db8:a700::100 >/dev/null || fail "11b-2a ping failed"
+ns21b2_logged() {
+    grep -q "\[TRACE\]\[ndp6\] Got a NS for" "$LOG21B2" 2>/dev/null
+}
+wait_for 3 ns21b2_logged || fail "--log-level trace -v unexpectedly downgraded below trace"
+kill -TERM "$p"
+wait "$p"
+p=""
+
+R ip -6 neigh flush all
+U ip -6 neigh flush all
+D ip -6 neigh flush all
+LOG21B3="$WORK/relay21b3.log"
+JOURNAL_STREAM="" nsenter --net=/run/netns/nsrelay "$BIN" \
+    -v --log-level warn -v -6 -u rdx0 -d rdx1 --no-sysctl \
+    >"$LOG21B3" 2>&1 &
+p=$!
+wait_for 5 rdx1_a700_ready
+D ping -6 -c 1 -W 2 2001:db8:a700::100 >/dev/null || fail "11b-2b ping failed"
+learned21b3_logged() {
+    grep -q "\[DEBUG\]\[ndp6\] Learned about" "$LOG21B3" 2>/dev/null
+}
+wait_for 3 learned21b3_logged || fail "-v --log-level warn -v did not enable debug"
+assert_not grep -q "\[TRACE\]" "$LOG21B3"
+kill -TERM "$p"
+wait "$p"
+p=""
+
+# 11c) systemd JOURNAL_STREAM single-channel <prio> mode when STDERR matches dev:ino
+LOG21C="$WORK/relay21c.log"
+: > "$LOG21C"
+j_dev_ino=$(python3 -c 'import os,sys; st=os.stat(sys.argv[1]); print(f"{st.st_dev}:{st.st_ino}")' "$LOG21C")
+JOURNAL_STREAM="$j_dev_ino" nsenter --net=/run/netns/nsrelay "$BIN" \
+    -6 -u rdx0 -d rdx1 --no-sysctl >>"$LOG21C" 2>&1 &
+p=$!
+relay21c_active() {
+    grep -q "^<6>\[INFO\]\[core\] Relay active on 2 interfaces$" "$LOG21C" 2>/dev/null
+}
+wait_for 5 relay21c_active
+grep -q "^<6>\[INFO\]\[ndp6\] Mirrored 2001:db8:a700::1/64 onto rdx1$" "$LOG21C" || \
+    fail "missing <6>[INFO][ndp6] journal priority prefix"
+[ "$(grep -c "Relay active on 2 interfaces" "$LOG21C" || true)" -eq 1 ] || \
+    fail "duplicate startup log in JOURNAL_STREAM mode"
+kill -TERM "$p"
+wait "$p"
+p=""
+
+# 11d) --daemon mode detaches from stderr cleanly, writes PID file, forwards
+# traffic, and removes PID file on SIGTERM.
+LOG21D="$WORK/relay21d.err"
+DAEMON_PIDFILE="$WORK/rdx-daemon.pid"
+rm -f "$DAEMON_PIDFILE"
+nsenter --net=/run/netns/nsrelay "$BIN" -6 -u rdx0 -d rdx1 --no-sysctl \
+    --daemon -p "$DAEMON_PIDFILE" >"$LOG21D" 2>&1
+daemon_pid_ready() {
+    [ -s "$DAEMON_PIDFILE" ] && kill -0 "$(cat "$DAEMON_PIDFILE")" 2>/dev/null
+}
+wait_for 5 daemon_pid_ready
+dpid="$(cat "$DAEMON_PIDFILE")"
+wait_for 5 rdx1_a700_ready
+D ping -6 -c 1 -W 2 2001:db8:a700::100 >/dev/null || fail "11d daemon ping failed"
+[ ! -s "$LOG21D" ] || fail "unexpected stderr output in --daemon mode"
+kill -TERM "$dpid"
+daemon_exited() {
+    ! kill -0 "$1" 2>/dev/null && [ ! -e "$DAEMON_PIDFILE" ]
+}
+wait_for 5 daemon_exited "$dpid"
+
+# 11e) Exact stale FIB rule reconciliation count (2 duplicate proto 169 rules
+# injected via raw RTM_NEWRULE without NLM_F_EXCL must report "2 FIB rules",
+# not 3) + wedged/broken stderr FIFO resilience (relaydx must not deadlock
+# packet forwarding on a full stderr pipe or die with SIGPIPE 141 when the pipe
+# reader closes before rdx_log_close()).
+R python3 - <<'PY'
+import socket
+import struct
+
+def rta(attr_type, payload):
+    rta_len = 4 + len(payload)
+    pad = (4 - (rta_len % 4)) % 4
+    return struct.pack("=HH", rta_len, attr_type) + payload + (b"\x00" * pad)
+
+s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+s.bind((0, 0))
+try:
+    attrs = (
+        rta(6, struct.pack("=I", 32765))          # FRA_PRIORITY
+        + rta(10, struct.pack("=I", 0x524458))    # FRA_FWMARK
+        + rta(15, struct.pack("=I", 16900))       # FRA_TABLE
+        + rta(21, struct.pack("=B", 169))         # FRA_PROTOCOL
+        + rta(17, b"rdx1\x00")                    # FRA_OIFNAME
+    )
+    # struct fib_rule_hdr: family=AF_INET6, action=FR_ACT_TO_TBL(1)
+    frh = struct.pack("=BBBBBBBBI", socket.AF_INET6, 0, 0, 0, 0, 0, 0, 1, 0)
+    # RTM_NEWRULE(32), NLM_F_REQUEST(0x1) + NLM_F_ACK(0x4) + NLM_F_CREATE(0x400) (no NLM_F_EXCL)
+    for seq in (1, 2):
+        total = 16 + len(frh) + len(attrs)
+        msg = struct.pack("=IHHIi", total, 32, 0x405, seq, 0) + frh + attrs
+        s.send(msg)
+        resp = s.recv(4096)
+        nl_len, nl_type, _, _, _ = struct.unpack_from("=IHHIi", resp, 0)
+        if nl_type != 2 or nl_len < 20:
+            raise SystemExit(f"unexpected netlink response type={nl_type}")
+        (err_code,) = struct.unpack_from("=i", resp, 16)
+        if err_code != 0:
+            raise SystemExit(f"RTM_NEWRULE failed err={err_code}")
+finally:
+    s.close()
+PY
+[ "$(grep -c "32765:" <<<"$(R ip -6 rule show)" || true)" -eq 2 ] || \
+    fail "expected 2 duplicate proto 169 rules at pref 32765 before reconciliation"
+# Inject 1 genuine stale unicast proto 169 host route plus 1 foreign non-unicast
+# (blackhole) proto 169 route: reconciliation must delete and count ONLY the 1
+# genuine unicast route while leaving the foreign blackhole route intact.
+R ip -6 route add 2001:db8:dead::88/128 dev rdx1 proto 169
+R ip -6 route add blackhole 2001:db8:dead::99/128 dev lo proto 169
+LOG21E="$WORK/relay21e.log"
+JOURNAL_STREAM="" nsenter --net=/run/netns/nsrelay "$BIN" \
+    -6 --ndp6 off -u rdx0 -d rdx1 --no-sysctl >"$LOG21E" 2>&1 &
+p=$!
+relay21e_active() {
+    [ "$(grep -c "\[INFO\]\[core\] Relay active on 2 interfaces" "$LOG21E" 2>/dev/null || true)" -ge "$1" ]
+}
+wait_for 5 relay21e_active 1
+grep -q "\[INFO\]\[ndp6\] Reconciled stale IPv6 NDP state (2 FIB rules, 1 routes, 0 mirrored addresses)" "$LOG21E" || \
+    fail "expected exact count '2 FIB rules, 1 routes' when reconciling stale proto 169 state"
+[ "$(grep -c "proto 169" <<<"$(R ip -6 rule show)" || true)" -eq 0 ] || \
+    fail "stale duplicate proto 169 rules remained after reconciliation"
+assert_not grep -q "2001:db8:dead::88" <<<"$(R ip -6 route show proto 169)"
+grep -q "blackhole 2001:db8:dead::99" <<<"$(R ip -6 route show proto 169)" || \
+    fail "foreign blackhole proto 169 route was unexpectedly deleted"
+R ip -6 route del blackhole 2001:db8:dead::99/128 dev lo proto 169
+kill -TERM "$p"
+wait "$p"
+p=""
+
+# Wedged full FIFO + broken pipe reader exit code test via Python helper (no shell pipes)
+python3 - "$BIN" "$WORK" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+import time
+
+bin_path, work_dir = sys.argv[1], sys.argv[2]
+r_fd, w_fd = os.pipe()
+try:
+    os.set_blocking(w_fd, False)
+    chunk = b"x" * 4096
+    while True:
+        try:
+            os.write(w_fd, chunk)
+        except BlockingIOError:
+            break
+    # Restore blocking mode on the shared file description (matching real Docker/shell pipes!)
+    os.set_blocking(w_fd, True)
+
+    env = dict(os.environ, JOURNAL_STREAM="")
+    proc = subprocess.Popen(
+        ["nsenter", "--net=/run/netns/nsrelay", bin_path, "-vv", "-6", "-u", "rdx0", "-d", "rdx1", "--no-sysctl"],
+        stdout=w_fd,
+        stderr=w_fd,
+        env=env,
+        preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_DFL),
+    )
+    os.close(w_fd)
+    w_fd = -1
+
+    # Wait briefly for relaydx startup + NDP mirroring while stderr pipe is 100% full
+    deadline = time.monotonic() + 5.0
+    ready = False
+    while time.monotonic() < deadline:
+        res = subprocess.run(
+            ["ip", "netns", "exec", "nsrelay", "ip", "-6", "addr", "show", "dev", "rdx1", "scope", "global"],
+            capture_output=True, text=True, check=False,
+        )
+        if "2001:db8:a700::1/64" in res.stdout and "tentative" not in res.stdout:
+            ready = True
+            break
+        time.sleep(0.1)
+    if not ready:
+        proc.kill()
+        raise SystemExit("relaydx wedged on full stderr pipe before mirroring downstream address")
+
+    # Traffic forwarding must succeed while stderr pipe remains completely full/unread
+    ping_rc = subprocess.call(
+        ["ip", "netns", "exec", "nsdown", "ping", "-6", "-c", "2", "-W", "2", "2001:db8:a700::100"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if ping_rc != 0:
+        proc.kill()
+        raise SystemExit(f"forwarding wedged while stderr pipe full (ping rc={ping_rc})")
+
+    # Now close the read end of the pipe BEFORE sending SIGTERM so shutdown logs hit EPIPE!
+    os.close(r_fd)
+    r_fd = -1
+    proc.send_signal(signal.SIGTERM)
+    rc = proc.wait(timeout=5.0)
+    if rc != 0:
+        raise SystemExit(f"expected clean exit 0 on broken stderr pipe, got rc={rc}")
+finally:
+    if w_fd >= 0:
+        os.close(w_fd)
+    if r_fd >= 0:
+        os.close(r_fd)
+PY
+
+# 11f-1) Paused PTY/TTY output (Ctrl-S / XOFF software flow control) must not
+# block packet forwarding or mutate O_NONBLOCK on the parent's shared TTY fd.
+R ip -6 neigh flush all
+U ip -6 neigh flush all
+D ip -6 neigh flush all
+python3 - "$BIN" <<'PY'
+import fcntl
+import os
+import pty
+import signal
+import subprocess
+import sys
+import termios
+import time
+
+bin_path = sys.argv[1]
+m_fd, s_fd = pty.openpty()
+try:
+    attrs = termios.tcgetattr(s_fd)
+    if not (attrs[0] & termios.IXON):
+        attrs[0] = attrs[0] + termios.IXON
+    termios.tcsetattr(s_fd, termios.TCSANOW, attrs)
+    # Pause terminal output via XOFF (Ctrl-S = 0x13) before starting relaydx
+    os.write(m_fd, b"\x13")
+
+    env = dict(os.environ, JOURNAL_STREAM="")
+    proc = subprocess.Popen(
+        ["nsenter", "--net=/run/netns/nsrelay", bin_path, "-vv", "-6", "-u", "rdx0", "-d", "rdx1", "--no-sysctl"],
+        stdin=s_fd,
+        stdout=s_fd,
+        stderr=s_fd,
+        env=env,
+        start_new_session=True,
+    )
+
+    deadline = time.monotonic() + 5.0
+    ready = False
+    while time.monotonic() < deadline:
+        res = subprocess.run(
+            ["ip", "netns", "exec", "nsrelay", "ip", "-6", "addr", "show", "dev", "rdx1", "scope", "global"],
+            capture_output=True, text=True, check=False,
+        )
+        if "2001:db8:a700::1/64" in res.stdout and "tentative" not in res.stdout:
+            ready = True
+            break
+        time.sleep(0.1)
+    if not ready:
+        proc.kill()
+        raise SystemExit("relaydx wedged on XOFF-paused PTY stderr before mirroring downstream address")
+
+    ping_rc = subprocess.call(
+        ["ip", "netns", "exec", "nsdown", "ping", "-6", "-c", "3", "-W", "2", "2001:db8:a700::100"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if ping_rc != 0:
+        proc.kill()
+        raise SystemExit(f"forwarding wedged while PTY output paused with Ctrl-S (ping rc={ping_rc})")
+
+    # Parent's shared slave PTY file description must remain blocking!
+    if fcntl.fcntl(s_fd, fcntl.F_GETFL) & os.O_NONBLOCK:
+        proc.kill()
+        raise SystemExit("relaydx mutated O_NONBLOCK on shared PTY slave file description")
+
+    proc.send_signal(signal.SIGTERM)
+    rc = proc.wait(timeout=5.0)
+    if rc != 0:
+        raise SystemExit(f"expected clean exit 0 on XOFF-paused PTY stderr, got rc={rc}")
+finally:
+    os.close(s_fd)
+    os.close(m_fd)
+PY
+
+# 11f-1a) Proactive timer delivery of "Dropped N log message(s)" after XON
+# (Ctrl-Q) when relaydx is completely idle at default info level (no new logs),
+# plus /proc-less + /dev/pts-less blocking character-device fallback safety.
+R ip -6 neigh flush all
+U ip -6 neigh flush all
+D ip -6 neigh flush all
+python3 - "$BIN" <<'PY'
+import os
+import pty
+import re
+import signal
+import subprocess
+import sys
+import termios
+import time
+
+bin_path = sys.argv[1]
+
+# Part 1: Default info level -> XOFF drops startup logs -> idle -> XON (Ctrl-Q)
+# -> rl_flush_timer must proactively emit Dropped summary within ~1s without
+# waiting for any new log event or SIGTERM!
+m_fd, s_fd = pty.openpty()
+try:
+    attrs = termios.tcgetattr(s_fd)
+    if not (attrs[0] & termios.IXON):
+        attrs[0] = attrs[0] + termios.IXON
+    termios.tcsetattr(s_fd, termios.TCSANOW, attrs)
+    os.set_blocking(m_fd, False)
+    os.write(m_fd, b"\x13")
+
+    env = dict(os.environ, JOURNAL_STREAM="")
+    proc = subprocess.Popen(
+        ["nsenter", "--net=/run/netns/nsrelay", bin_path, "-6", "-u", "rdx0", "-d", "rdx1", "--no-sysctl"],
+        stdin=s_fd,
+        stdout=s_fd,
+        stderr=s_fd,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        ready = False
+        while time.monotonic() < deadline:
+            res = subprocess.run(
+                ["ip", "netns", "exec", "nsrelay", "ip", "-6", "addr", "show", "dev", "rdx1", "scope", "global"],
+                capture_output=True, text=True, check=False,
+            )
+            if "2001:db8:a700::1/64" in res.stdout and "tentative" not in res.stdout:
+                ready = True
+                break
+            time.sleep(0.1)
+        if not ready:
+            raise SystemExit("relaydx failed to mirror under XOFF at default info level")
+
+        # Resume PTY via XON (Ctrl-Q = 0x11) while relaydx stays idle & running
+        os.write(m_fd, b"\x11")
+        buf = bytearray()
+        drop_pat = re.compile(
+            r"\[WARN\]\[core\] Dropped [1-9]\d* log message\(s\) \(output sink busy or unavailable\)"
+        )
+        proactive_ok = False
+        deadline = time.monotonic() + 3.5
+        while time.monotonic() < deadline:
+            try:
+                chunk = os.read(m_fd, 4096)
+                if chunk:
+                    buf.extend(chunk)
+            except BlockingIOError:
+                pass
+            if drop_pat.search(buf.decode("utf-8", "replace")):
+                proactive_ok = True
+                break
+            time.sleep(0.05)
+        if not proactive_ok:
+            raise SystemExit(
+                f"expected proactive timer Dropped summary while idle after XON, got: {buf.decode('utf-8', 'replace')!r}"
+            )
+        if proc.poll() is not None:
+            raise SystemExit(f"expected relaydx to still be running during proactive summary check, rc={proc.returncode}")
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=5.0)
+            if rc != 0:
+                raise SystemExit(f"expected clean exit 0 after proactive summary check, got rc={rc}")
+finally:
+    os.close(s_fd)
+    os.close(m_fd)
+
+# Part 2: /proc-less and /dev/pts-less fallback where stderr_nb_fd cannot be
+# opened and a nearly full blocking TTY reports POLLOUT with < len bytes free:
+# relaydx must NOT block packet forwarding in n_tty_write().
+m_fd2, s_fd2 = pty.openpty()
+try:
+    attrs2 = termios.tcgetattr(s_fd2)
+    if attrs2[1] & termios.OPOST:
+        attrs2[1] = attrs2[1] - termios.OPOST
+    termios.tcsetattr(s_fd2, termios.TCSANOW, attrs2)
+    os.set_blocking(m_fd2, False)
+
+    probe2 = os.open(
+        f"/proc/self/fd/{s_fd2}",
+        os.O_WRONLY + os.O_NONBLOCK + os.O_NOCTTY,
+    )
+    try:
+        sent = 0
+        while sent < 524288:
+            try:
+                sent += os.write(probe2, b"Z" * 256)
+            except BlockingIOError:
+                break
+        while sent < 524288:
+            try:
+                sent += os.write(probe2, b"Z")
+            except BlockingIOError:
+                break
+        # Free just a sliver so POLLOUT can assert with tiny write room
+        try:
+            os.read(m_fd2, 64)
+        except BlockingIOError:
+            pass
+    finally:
+        os.close(probe2)
+
+    env2 = dict(os.environ, JOURNAL_STREAM="")
+    proc2 = subprocess.Popen(
+        [
+            "nsenter", "--net=/run/netns/nsrelay", "unshare", "-m", "sh", "-ec",
+            'mount -t tmpfs -o size=16k tmpfs /proc && '
+            'if [ -d /dev/pts ]; then mount -t tmpfs -o size=16k tmpfs /dev/pts; fi && '
+            'exec "$1" -vv --ndp6 relay -u rdx0 -d rdx1 --no-watch --no-sysctl',
+            "_", bin_path,
+        ],
+        stdin=s_fd2,
+        stdout=s_fd2,
+        stderr=s_fd2,
+        env=env2,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        ready = False
+        while time.monotonic() < deadline:
+            res = subprocess.run(
+                ["ip", "netns", "exec", "nsrelay", "ip", "-6", "addr", "show", "dev", "rdx1", "scope", "global"],
+                capture_output=True, text=True, check=False,
+            )
+            if "2001:db8:a700::1/64" in res.stdout and "tentative" not in res.stdout:
+                ready = True
+                break
+            time.sleep(0.1)
+        if not ready:
+            raise SystemExit("relaydx stalled on /proc-less blocking PTY stderr fallback")
+        prc = subprocess.call(
+            ["ip", "netns", "exec", "nsdown", "ping", "-6", "-c", "2", "-W", "2", "2001:db8:a700::100"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if prc != 0:
+            raise SystemExit(f"forwarding failed on /proc-less blocking PTY stderr fallback (rc={prc})")
+    finally:
+        if proc2.poll() is None:
+            proc2.send_signal(signal.SIGTERM)
+            rc2 = proc2.wait(timeout=5.0)
+            if rc2 != 0:
+                raise SystemExit(f"expected clean exit 0 on /proc-less PTY fallback, got rc={rc2}")
+finally:
+    os.close(s_fd2)
+    os.close(m_fd2)
+PY
+
+# 11f-1b) Partial-line truncation on a nearly full PTY must insert a recovery
+# newline before emitting the "[WARN][core] Dropped N log message(s)" summary
+# on its own clean line once the terminal drains. Slab geometry is measured
+# dynamically and gracefully skipped if a non-standard kernel PTY buffer does
+# not produce a mid-line split.
+R ip -6 neigh flush all
+U ip -6 neigh flush all
+D ip -6 neigh flush all
+python3 - "$BIN" <<'PY'
+import os
+import pty
+import re
+import signal
+import subprocess
+import sys
+import termios
+import time
+
+bin_path = sys.argv[1]
+m_fd, s_fd = pty.openpty()
+try:
+    attrs = termios.tcgetattr(s_fd)
+    if attrs[1] & termios.OPOST:
+        attrs[1] = attrs[1] - termios.OPOST
+    termios.tcsetattr(s_fd, termios.TCSANOW, attrs)
+    os.set_blocking(m_fd, False)
+
+    def fill_pty_to_eagain(wfd, limit_bytes=524288):
+        total = 0
+        line_blk = (b"P" * 255) + b"\n"
+        while total < limit_bytes:
+            try:
+                total += os.write(wfd, line_blk)
+            except BlockingIOError:
+                break
+        while total < limit_bytes:
+            try:
+                total += os.write(wfd, b"P")
+            except BlockingIOError:
+                return True
+        return False
+
+    def free_one_pty_quantum(rfd, wfd):
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                os.read(rfd, 128)
+            except BlockingIOError:
+                pass
+            time.sleep(0.005)
+            try:
+                if os.write(wfd, b"\n") == 1:
+                    return True
+            except BlockingIOError:
+                continue
+        return False
+
+    probe_fd = os.open(
+        f"/proc/self/fd/{s_fd}",
+        os.O_WRONLY + os.O_NONBLOCK + os.O_NOCTTY,
+    )
+    precond_ok = False
+    try:
+        if fill_pty_to_eagain(probe_fd) and free_one_pty_quantum(m_fd, probe_fd):
+            # Dynamically measure how many additional bytes fit in this kernel's
+            # freed PTY quantum instead of hardcoding 256 bytes.
+            extra = 0
+            while extra < 65536:
+                try:
+                    extra += os.write(probe_fd, b"P")
+                except BlockingIOError:
+                    break
+            quantum = 1 + extra
+            if quantum >= 40 and quantum < 65536 and free_one_pty_quantum(m_fd, probe_fd):
+                want_pad = quantum - 26
+                pad = (b"Q" * (want_pad - 1)) + b"\n"
+                try:
+                    if os.write(probe_fd, pad) == len(pad):
+                        precond_ok = True
+                except BlockingIOError:
+                    precond_ok = False
+    finally:
+        os.close(probe_fd)
+
+    if not precond_ok:
+        print("[SKIP] 11f-1b: kernel PTY buffer geometry did not expose fixed partial-write room")
+        sys.exit(0)
+
+    env = dict(os.environ, JOURNAL_STREAM="")
+    proc = subprocess.Popen(
+        ["nsenter", "--net=/run/netns/nsrelay", bin_path, "-vv", "-6", "-u", "rdx0", "-d", "rdx1", "--no-sysctl"],
+        stdin=s_fd,
+        stdout=s_fd,
+        stderr=s_fd,
+        env=env,
+        start_new_session=True,
+    )
+
+    deadline = time.monotonic() + 5.0
+    ready = False
+    while time.monotonic() < deadline:
+        res = subprocess.run(
+            ["ip", "netns", "exec", "nsrelay", "ip", "-6", "addr", "show", "dev", "rdx1", "scope", "global"],
+            capture_output=True, text=True, check=False,
+        )
+        if "2001:db8:a700::1/64" in res.stdout and "tentative" not in res.stdout:
+            ready = True
+            break
+        time.sleep(0.1)
+    if not ready:
+        proc.kill()
+        raise SystemExit("relaydx wedged on partially filled PTY before mirroring")
+
+    ping_rc = subprocess.call(
+        ["ip", "netns", "exec", "nsdown", "ping", "-6", "-c", "2", "-W", "2", "2001:db8:a700::100"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if ping_rc != 0:
+        proc.kill()
+        raise SystemExit(f"forwarding wedged on full PTY after partial write (rc={ping_rc})")
+
+    pre_drain = bytearray()
+    idle_polls = 0
+    while idle_polls < 6:
+        try:
+            chunk = os.read(m_fd, 8192)
+        except BlockingIOError:
+            idle_polls += 1
+            time.sleep(0.01)
+            continue
+        if not chunk:
+            break
+        pre_drain.extend(chunk)
+        idle_polls = 0
+
+    mid_line_split = not pre_drain.endswith(b"\n")
+    if not mid_line_split:
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5.0)
+        if rc != 0:
+            raise SystemExit(f"expected clean exit 0 when PTY aligned on line boundary, got rc={rc}")
+        print("[SKIP] 11f-1b: kernel PTY aligned write on line boundary without mid-line split")
+        sys.exit(0)
+
+    proc.send_signal(signal.SIGTERM)
+    rc = proc.wait(timeout=5.0)
+    if rc != 0:
+        raise SystemExit(f"expected clean exit 0 after PTY drain, got rc={rc}")
+
+    post_drain = bytearray()
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        try:
+            chunk = os.read(m_fd, 8192)
+        except BlockingIOError:
+            if b"Stopping relaydx" in post_drain and post_drain.endswith(b"\n"):
+                break
+            time.sleep(0.01)
+            continue
+        if not chunk:
+            break
+        post_drain.extend(chunk)
+
+    if not post_drain.startswith(b"\n"):
+        raise SystemExit(
+            f"expected recovery newline before next log line after partial write, got: {bytes(post_drain[:80])!r}"
+        )
+
+    post_lines = post_drain.decode("utf-8", "replace").splitlines()
+    drop_pat = re.compile(
+        r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} \[WARN\]\[core\] "
+        r"Dropped [1-9]\d* log message\(s\) \(output sink busy or unavailable\)$"
+    )
+    if not any(drop_pat.match(ln) for ln in post_lines):
+        raise SystemExit(f"missing clean standalone Dropped summary line after PTY recovery, got: {post_lines!r}")
+    if not any("[INFO][core] Stopping relaydx" in ln for ln in post_lines):
+        raise SystemExit(f"missing clean Stopping relaydx line after PTY recovery, got: {post_lines!r}")
+finally:
+    os.close(s_fd)
+    os.close(m_fd)
+PY
+
+# 11f-2) --daemon mode must send to /dev/log non-blockingly (both SOCK_DGRAM and
+# SOCK_STREAM), work even on hosts without a pre-existing /dev/log mount target,
+# automatically recover when /dev/log switches from SOCK_STREAM to SOCK_DGRAM
+# at runtime, and exit cleanly on SIGTERM (failing explicitly on timeout).
+R ip -6 neigh flush all
+U ip -6 neigh flush all
+D ip -6 neigh flush all
+nsenter --net=/run/netns/nsrelay unshare -m python3 - "$BIN" "$WORK" <<'PY'
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+bin_path, work_dir = sys.argv[1], sys.argv[2]
+pid_file = os.path.join(work_dir, "rdx-wedged-syslog.pid")
+if os.path.exists(pid_file):
+    os.unlink(pid_file)
+
+# Build a private /dev tmpfs inside this mount namespace so the test never
+# touches host devtmpfs and works even when host /dev/log is absent or a
+# dangling symlink.
+saved_dev_dir = os.path.join(work_dir, "saved-dev")
+os.makedirs(saved_dev_dir, exist_ok=True)
+saved_devs = []
+for dev_name in ("null", "zero", "urandom"):
+    src_dev = "/dev/" + dev_name
+    if os.path.exists(src_dev):
+        dst_save = os.path.join(saved_dev_dir, dev_name)
+        open(dst_save, "wb").close()
+        subprocess.check_call(["mount", "--bind", src_dev, dst_save])
+        saved_devs.append((dev_name, dst_save))
+
+def wait_daemon_pid(pfile):
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if os.path.exists(pfile) and os.path.getsize(pfile) > 0:
+            with open(pfile, "r", encoding="utf-8") as fp:
+                txt = fp.read().strip()
+            if txt:
+                return int(txt)
+        time.sleep(0.05)
+    raise SystemExit(f"daemon pidfile {pfile} was not created in time")
+
+def wait_rdx1_mirror(dpid, label):
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        res = subprocess.run(
+            ["ip", "-6", "addr", "show", "dev", "rdx1", "scope", "global"],
+            capture_output=True, text=True, check=False,
+        )
+        if "2001:db8:a700::1/64" in res.stdout and "tentative" not in res.stdout:
+            return
+        time.sleep(0.1)
+    try:
+        os.kill(dpid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    raise SystemExit(f"daemon wedged before mirroring downstream address ({label})")
+
+SYSLOG_DAEMON_PRIOS = ("<27>", "<28>", "<30>", "<31>")
+
+def wait_dgram_syslog(dgram_sock, dpid, label, timeout=3.0):
+    dgram_sock.setblocking(False)
+    tag = f"relaydx[{dpid}]:"
+    msgs = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        while True:
+            try:
+                raw = dgram_sock.recv(4096)
+            except BlockingIOError:
+                break
+            msgs.append(raw.decode("utf-8", "replace"))
+        if any(m.startswith(SYSLOG_DAEMON_PRIOS) and tag in m and "\x00" not in m for m in msgs):
+            return msgs
+        time.sleep(0.02)
+    raise SystemExit(
+        f"expected RFC 3164 LOG_DAEMON (<27..31>) syslog datagrams with {tag} ({label}), got: {msgs[:3]}"
+    )
+
+def wait_stream_syslog(listen_sock, accepted_conns, dpid, label, timeout=3.0):
+    listen_sock.setblocking(False)
+    tag = f"relaydx[{dpid}]:"
+    bufs = {}
+    eof_keys = set()
+    complete_records = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        while True:
+            try:
+                conn, _ = listen_sock.accept()
+            except BlockingIOError:
+                break
+            conn.setblocking(False)
+            accepted_conns.append(conn)
+        for conn in accepted_conns:
+            key = id(conn)
+            if key in eof_keys:
+                continue
+            buf = bufs.setdefault(key, bytearray())
+            while True:
+                try:
+                    chunk = conn.recv(4096)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    eof_keys.add(key)
+                    break
+                buf.extend(chunk)
+            if b"\x00" in buf:
+                parts = buf.split(b"\x00")
+                for raw_rec in parts[:-1]:
+                    complete_records.append(raw_rec.decode("utf-8", "replace"))
+                bufs[key] = bytearray(parts[-1])
+        if any(r.startswith(SYSLOG_DAEMON_PRIOS) and tag in r for r in complete_records):
+            return complete_records
+        time.sleep(0.02)
+    partial_preview = [bytes(b[:120]) for b in bufs.values() if b]
+    raise SystemExit(
+        f"expected NUL-delimited RFC 3164 SOCK_STREAM syslog record with {tag} ({label}), "
+        f"conns={len(accepted_conns)}, complete={complete_records[:3]!r}, partial={partial_preview!r}"
+    )
+
+def stop_daemon_or_fail(dpid, pfile, label):
+    os.kill(dpid, signal.SIGTERM)
+    deadline = time.monotonic() + 5.0
+    exited = False
+    while time.monotonic() < deadline:
+        try:
+            os.kill(dpid, 0)
+        except ProcessLookupError:
+            exited = True
+            break
+        time.sleep(0.05)
+    if not exited or os.path.exists(pfile):
+        try:
+            os.kill(dpid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        raise SystemExit(
+            f"daemon failed to exit cleanly on SIGTERM ({label}: exited={exited}, pidfile_exists={os.path.exists(pfile)})"
+        )
+
+orig_qlen = subprocess.check_output(["sysctl", "-n", "net.unix.max_dgram_qlen"], text=True).strip()
+subprocess.check_call(["sysctl", "-qw", "net.unix.max_dgram_qlen=4"])
+mounted_private_dev = False
+try:
+    subprocess.check_call(["mount", "-t", "tmpfs", "-o", "mode=0755,size=64k", "tmpfs", "/dev"])
+    mounted_private_dev = True
+    for dev_name, dst_save in saved_devs:
+        target_dev = "/dev/" + dev_name
+        open(target_dev, "wb").close()
+        subprocess.check_call(["mount", "--bind", dst_save, target_dev])
+
+    if os.path.lexists("/dev/log"):
+        raise SystemExit("expected private /dev tmpfs to start without /dev/log")
+
+    # Part A: Unread SOCK_DGRAM /dev/log with max_dgram_qlen=4 must not stall forwarding
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    dpid = None
+    try:
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        srv.bind("/dev/log")
+        subprocess.check_call([
+            bin_path, "-vv", "-6", "-u", "rdx0", "-d", "rdx1",
+            "--no-sysctl", "--daemon", "-p", pid_file,
+        ])
+        dpid = wait_daemon_pid(pid_file)
+        wait_rdx1_mirror(dpid, "SOCK_DGRAM /dev/log")
+
+        for round_idx in range(4):
+            subprocess.run(["ip", "netns", "exec", "nsdown", "ip", "-6", "neigh", "flush", "all"], check=False)
+            subprocess.run(["ip", "-6", "neigh", "flush", "all"], check=False)
+            prc = subprocess.call(
+                ["ip", "netns", "exec", "nsdown", "ping", "-6", "-c", "2", "-W", "2", "2001:db8:a700::100"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if prc != 0:
+                os.kill(dpid, signal.SIGKILL)
+                raise SystemExit(f"daemon forwarding stalled on unread SOCK_DGRAM /dev/log at round {round_idx} (rc={prc})")
+
+        wait_dgram_syslog(srv, dpid, "SOCK_DGRAM backpressure")
+
+        stop_daemon_or_fail(dpid, pid_file, "SOCK_DGRAM backpressure")
+        post_stop_dgrams = wait_dgram_syslog(srv, dpid, "SOCK_DGRAM drop summary")
+        dpid = None
+        if not any(
+            m.startswith("<28>") and "Dropped " in m and "log message(s) (output sink busy or unavailable)" in m
+            for m in post_stop_dgrams
+        ):
+            raise SystemExit(f"expected <28> [WARN][core] Dropped summary datagram on recovery, got: {post_stop_dgrams!r}")
+    finally:
+        if dpid is not None:
+            try:
+                os.kill(dpid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        srv.close()
+        if os.path.lexists("/dev/log"):
+            os.unlink("/dev/log")
+
+    # Part B: Unread SOCK_STREAM /dev/log backpressure + live switch of /dev/log
+    # from SOCK_STREAM -> SOCK_DGRAM while the SAME daemon PID remains running!
+    ssrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    accepted = []
+    dgram_after = None
+    dpid = None
+    try:
+        ssrv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        ssrv.bind("/dev/log")
+        ssrv.listen(2)
+        ssrv.setblocking(False)
+
+        subprocess.check_call([
+            bin_path, "-vv", "-6", "-u", "rdx0", "-d", "rdx1",
+            "--no-sysctl", "--daemon", "-p", pid_file,
+        ])
+        dpid = wait_daemon_pid(pid_file)
+
+        deadline = time.monotonic() + 5.0
+        ready = False
+        while time.monotonic() < deadline:
+            try:
+                conn, _ = ssrv.accept()
+                conn.setblocking(False)
+                accepted.append(conn)
+            except BlockingIOError:
+                pass
+            res = subprocess.run(
+                ["ip", "-6", "addr", "show", "dev", "rdx1", "scope", "global"],
+                capture_output=True, text=True, check=False,
+            )
+            if "2001:db8:a700::1/64" in res.stdout and "tentative" not in res.stdout:
+                ready = True
+                break
+            time.sleep(0.1)
+        if not ready:
+            os.kill(dpid, signal.SIGKILL)
+            raise SystemExit("daemon wedged before mirror under SOCK_STREAM /dev/log")
+
+        for round_idx in range(6):
+            subprocess.run(["ip", "netns", "exec", "nsdown", "ip", "-6", "neigh", "flush", "all"], check=False)
+            subprocess.run(["ip", "-6", "neigh", "flush", "all"], check=False)
+            prc = subprocess.call(
+                ["ip", "netns", "exec", "nsdown", "ping", "-6", "-c", "2", "-W", "2", "2001:db8:a700::100"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if prc != 0:
+                os.kill(dpid, signal.SIGKILL)
+                raise SystemExit(f"daemon stalled on unread SOCK_STREAM /dev/log at round {round_idx}")
+
+        wait_stream_syslog(ssrv, accepted, dpid, "SOCK_STREAM backpressure")
+
+        # Now replace SOCK_STREAM /dev/log live with a SOCK_DGRAM /dev/log receiver
+        # while the SAME relaydx daemon process (dpid) stays running!
+        for conn in accepted:
+            conn.close()
+        accepted = []
+        ssrv.close()
+        ssrv = None
+        os.unlink("/dev/log")
+
+        dgram_after = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        dgram_after.bind("/dev/log")
+        dgram_after.setblocking(False)
+
+        subprocess.run(["ip", "netns", "exec", "nsdown", "ip", "-6", "neigh", "flush", "all"], check=False)
+        subprocess.run(["ip", "-6", "neigh", "flush", "all"], check=False)
+        prc = subprocess.call(
+            ["ip", "netns", "exec", "nsdown", "ping", "-6", "-c", "1", "-W", "2", "2001:db8:a700::100"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if prc != 0:
+            raise SystemExit(f"forwarding failed after switching /dev/log from SOCK_STREAM to SOCK_DGRAM (rc={prc})")
+
+        wait_dgram_syslog(dgram_after, dpid, "SOCK_STREAM->SOCK_DGRAM switch")
+
+        # Also exercise DGRAM -> healthy connected STREAM -> DGRAM (where syslog_fd
+        # is still open and hits EPIPE on send() before connect() sees EPROTOTYPE).
+        dgram_after.close()
+        dgram_after = None
+        os.unlink("/dev/log")
+
+        ssrv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ssrv.bind("/dev/log")
+        ssrv.listen(2)
+        ssrv.setblocking(False)
+
+        subprocess.run(["ip", "netns", "exec", "nsdown", "ip", "-6", "neigh", "flush", "all"], check=False)
+        subprocess.run(["ip", "-6", "neigh", "flush", "all"], check=False)
+        prc = subprocess.call(
+            ["ip", "netns", "exec", "nsdown", "ping", "-6", "-c", "1", "-W", "2", "2001:db8:a700::100"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if prc != 0:
+            raise SystemExit(f"forwarding failed after switching /dev/log back to SOCK_STREAM (rc={prc})")
+
+        wait_stream_syslog(ssrv, accepted, dpid, "SOCK_DGRAM->SOCK_STREAM recovery")
+
+        for conn in accepted:
+            conn.close()
+        accepted = []
+        ssrv.close()
+        ssrv = None
+        os.unlink("/dev/log")
+
+        dgram_after = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        dgram_after.bind("/dev/log")
+        dgram_after.setblocking(False)
+
+        subprocess.run(["ip", "netns", "exec", "nsdown", "ip", "-6", "neigh", "flush", "all"], check=False)
+        subprocess.run(["ip", "-6", "neigh", "flush", "all"], check=False)
+        prc = subprocess.call(
+            ["ip", "netns", "exec", "nsdown", "ping", "-6", "-c", "1", "-W", "2", "2001:db8:a700::100"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if prc != 0:
+            raise SystemExit(f"forwarding failed on connected-stream->dgram switch (rc={prc})")
+
+        wait_dgram_syslog(dgram_after, dpid, "open SOCK_STREAM (EPIPE->EPROTOTYPE) -> SOCK_DGRAM")
+
+        stop_daemon_or_fail(dpid, pid_file, "SOCK_STREAM->SOCK_DGRAM recovery")
+        dpid = None
+    finally:
+        if dpid is not None:
+            try:
+                os.kill(dpid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for conn in accepted:
+            conn.close()
+        if ssrv is not None:
+            ssrv.close()
+        if dgram_after is not None:
+            dgram_after.close()
+        if os.path.lexists("/dev/log"):
+            os.unlink("/dev/log")
+finally:
+    subprocess.run(["sysctl", "-qw", f"net.unix.max_dgram_qlen={orig_qlen}"], check=False)
+    if mounted_private_dev:
+        for dev_name, _ in reversed(saved_devs):
+            subprocess.run(["umount", "-l", "/dev/" + dev_name], check=False)
+        subprocess.run(["umount", "-l", "/dev"], check=False)
+    for _, dst_save in reversed(saved_devs):
+        subprocess.run(["umount", "-l", dst_save], check=False)
+PY
+
+# 11f-3) Kernel rejection of downstream RTM_NEWADDR (e.g. disable_ipv6=1 on -d
+# in --no-watch mode) must NOT log "Mirrored ... onto rdx1" or "Removed mirrored
+# address ... from rdx1", and MUST succeed + log "Mirrored" once re-enabled.
+LOG21F3A="$WORK/relay21f3a.log"
+R sysctl -qw net.ipv6.conf.rdx1.disable_ipv6=1
+JOURNAL_STREAM="" nsenter --net=/run/netns/nsrelay "$BIN" \
+    --no-watch -6 -u rdx0 -d rdx1 --no-sysctl >"$LOG21F3A" 2>&1 &
+p=$!
+relay21f3a_active() {
+    grep -q "\[INFO\]\[core\] Relay active on 2 interfaces" "$LOG21F3A" 2>/dev/null
+}
+wait_for 5 relay21f3a_active
+assert_not grep -q "\[INFO\]\[ndp6\] Mirrored 2001:db8:a700::1/64 onto rdx1" "$LOG21F3A"
+grep -q "\[WARN\]\[ndp6\] Failed to mirror 2001:db8:a700::1/64 onto rdx1:" "$LOG21F3A" || \
+    fail "missing [WARN][ndp6] diagnostic when kernel rejected downstream RTM_NEWADDR"
+kill -TERM "$p"
+wait "$p"
+p=""
+assert_not grep -q "\[INFO\]\[ndp6\] Removed mirrored address 2001:db8:a700::1/64 from rdx1" "$LOG21F3A"
+
+LOG21F3="$WORK/relay21f3.log"
+JOURNAL_STREAM="" nsenter --net=/run/netns/nsrelay "$BIN" \
+    --no-watch -6 -u rdx0 -d rdx1 --no-sysctl >"$LOG21F3" 2>&1 &
+p=$!
+relay21f3_active() {
+    grep -q "\[INFO\]\[core\] Relay active on 2 interfaces" "$LOG21F3" 2>/dev/null
+}
+wait_for 5 relay21f3_active
+assert_not grep -q "\[INFO\]\[ndp6\] Mirrored 2001:db8:a700::1/64 onto rdx1" "$LOG21F3"
+# Re-enable IPv6 on rdx1 and refresh upstream address -> mirror retry must now succeed and log [INFO][ndp6] Mirrored
+R sysctl -qw net.ipv6.conf.rdx1.disable_ipv6=0
+R ip -6 addr change 2001:db8:a700::1/64 dev rdx0 valid_lft 3600 preferred_lft 1800
+wait_for 5 rdx1_a700_ready
+relay21f3_mirrored() {
+    grep -q "\[INFO\]\[ndp6\] Mirrored 2001:db8:a700::1/64 onto rdx1" "$LOG21F3" 2>/dev/null
+}
+wait_for 5 relay21f3_mirrored || \
+    fail "missing [INFO][ndp6] Mirrored log after downstream IPv6 was re-enabled and address refreshed"
+R ip -6 addr change 2001:db8:a700::1/64 dev rdx0 valid_lft forever preferred_lft forever
+kill -TERM "$p"
+wait "$p"
+p=""
+grep -q "\[INFO\]\[ndp6\] Removed mirrored address 2001:db8:a700::1/64 from rdx1" "$LOG21F3" || \
+    fail "missing [INFO][ndp6] Removed mirrored address log on shutdown after successful mirror"
+
+echo "[PASS] 11. Unified logging levels (default info, subsystem filters, proactive RL timer, wedged/EPIPE/TTY/syslog sinks & ACK-verified mirror logs) verified"
 echo "ALL_HOTSPOT_SWITCH_E2E_PASSED"

@@ -22,12 +22,12 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/socket.h>
-#include <syslog.h>
 
 #include <linux/rtnetlink.h>
 
 #include "libubox/list.h"
 #include "libubox/uloop.h"
+#include "log.h"
 
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
 #define RELAYD_BUFFER_SIZE 8192
@@ -177,9 +177,6 @@ struct relayd_config {
 };
 
 extern struct list_head interfaces;
-extern int debug;
-#define DPRINTF(level, ...) \
-	do { if (debug >= (level)) fprintf(stderr, __VA_ARGS__); } while (0)
 
 extern int route_table;
 extern uint8_t local_addr[4];
@@ -209,8 +206,6 @@ int relayd_get_interface_mtu(const char *ifname);
 int relayd_get_interface_mac(const char *ifname, uint8_t mac[6]);
 void relayd_urandom(void *data, size_t len);
 int relaydx_notify(const char *message);
-void relaydx_log_ratelimited(int priority, const char *key, const char *format,
-		...);
 
 ssize_t relayd_dns_encode_name(const char *name, uint8_t *output,
 		size_t output_size);

@@ -31,6 +31,7 @@
 
 #include <linux/filter.h>
 
+#define RDX_LOG_SUBSYS RDX_SUBSYS_ARP4
 #include "relaydx.h"
 
 #ifndef SKF_AD_OFF
@@ -189,7 +190,7 @@ static void del_host(struct relayd_host *host)
 {
 	struct relayd_route *route, *tmp;
 
-	DPRINTF(1, "%s: deleting host "IP_FMT" ("MAC_FMT")\n", host->rif->ifname,
+	rdx_debug("%s: deleting host "IP_FMT" ("MAC_FMT")", host->rif->ifname,
 		IP_BUF(host->ipaddr), MAC_BUF(host->lladdr));
 
 	list_for_each_entry_safe(route, tmp, &host->routes, list) {
@@ -234,7 +235,7 @@ static void send_arp_request(struct relayd_interface *rif, const uint8_t *ipaddr
 	memset(pkt.arp.arp_tha, 0, ETH_ALEN);
 	memset(pkt.eth.ether_dhost, 0xff, ETH_ALEN);
 
-	DPRINTF(2, "%s: sending ARP who-has "IP_FMT", tell "IP_FMT" ("MAC_FMT")\n",
+	rdx_trace("%s: sending ARP who-has "IP_FMT", tell "IP_FMT" ("MAC_FMT")",
 		rif->ifname, IP_BUF(pkt.arp.arp_tpa),
 		IP_BUF(pkt.arp.arp_spa), MAC_BUF(pkt.eth.ether_shost));
 
@@ -293,7 +294,7 @@ static void send_arp_reply(struct relayd_interface *rif, const uint8_t spa[4],
 		memcpy(pkt.eth.ether_dhost, tha, ETH_ALEN);
 		memcpy(pkt.arp.arp_tha, tha, ETH_ALEN);
 
-		DPRINTF(2, "%s: sending ARP reply to "IP_FMT", "IP_FMT" is at ("MAC_FMT")\n",
+		rdx_trace("%s: sending ARP reply to "IP_FMT", "IP_FMT" is at ("MAC_FMT")",
 			rif->ifname, IP_BUF(pkt.arp.arp_tpa),
 			IP_BUF(pkt.arp.arp_spa), MAC_BUF(pkt.eth.ether_shost));
 	} else {
@@ -301,7 +302,7 @@ static void send_arp_reply(struct relayd_interface *rif, const uint8_t spa[4],
 		memset(pkt.eth.ether_dhost, 0xff, ETH_ALEN);
 		memset(pkt.arp.arp_tha, 0xff, ETH_ALEN);
 
-		DPRINTF(2, "%s: sending gratuitous ARP: "IP_FMT" is at ("MAC_FMT")\n",
+		rdx_trace("%s: sending gratuitous ARP: "IP_FMT" is at ("MAC_FMT")",
 			rif->ifname, IP_BUF(pkt.arp.arp_tpa),
 			MAC_BUF(pkt.eth.ether_shost));
 	}
@@ -355,7 +356,7 @@ static struct relayd_host *add_host(struct relayd_interface *rif, const uint8_t 
 	if (rif->host_count >= RELAYD_MAX_IPV4_HOSTS)
 		return NULL;
 
-	DPRINTF(1, "%s: adding host "IP_FMT" ("MAC_FMT")\n", rif->ifname,
+	rdx_debug("%s: adding host "IP_FMT" ("MAC_FMT")", rif->ifname,
 			IP_BUF(ipaddr), MAC_BUF(lladdr));
 
 	host = calloc(1, sizeof(*host));
@@ -453,7 +454,7 @@ static void relay_arp_request(struct relayd_interface *from_rif, struct arp_pack
 		memcpy(reqpkt.arp.arp_sha, rif->sll.sll_addr, ETH_ALEN);
 		memset(reqpkt.arp.arp_tha, 0, ETH_ALEN);
 
-		DPRINTF(2, "%s: sending ARP who-has "IP_FMT", tell "IP_FMT" ("MAC_FMT")\n",
+		rdx_trace("%s: relaying ARP who-has "IP_FMT", tell "IP_FMT" ("MAC_FMT")",
 			rif->ifname, IP_BUF(reqpkt.arp.arp_tpa),
 			IP_BUF(reqpkt.arp.arp_spa), MAC_BUF(reqpkt.eth.ether_shost));
 
@@ -466,7 +467,7 @@ static void recv_arp_request(struct relayd_interface *rif, struct arp_packet *pk
 {
 	struct relayd_host *host;
 
-	DPRINTF(2, "%s: ARP who-has "IP_FMT", tell "IP_FMT" ("MAC_FMT")\n",
+	rdx_trace("%s: ARP who-has "IP_FMT", tell "IP_FMT" ("MAC_FMT")",
 		rif->ifname,
 		IP_BUF(pkt->arp.arp_tpa),
 		IP_BUF(pkt->arp.arp_spa),
@@ -513,7 +514,7 @@ static void recv_arp_reply(struct relayd_interface *rif, struct arp_packet *pkt)
 {
 	struct relayd_host *host;
 
-	DPRINTF(2, "%s: received ARP reply for "IP_FMT" from "MAC_FMT", deliver to "IP_FMT"\n",
+	rdx_trace("%s: received ARP reply for "IP_FMT" from "MAC_FMT", deliver to "IP_FMT,
 		rif->ifname,
 		IP_BUF(pkt->arp.arp_spa),
 		MAC_BUF(pkt->eth.ether_shost),
@@ -581,7 +582,8 @@ static void recv_packet(struct uloop_fd *fd, unsigned int events)
 		else if (pkt->arp.arp_op == htons(ARPOP_REQUEST))
 			recv_arp_request(rif, pkt);
 		else
-			DPRINTF(1, "received unknown packet type: %04x\n", ntohs(pkt->arp.arp_op));
+			rdx_trace("%s: received unknown ARP operation 0x%04x",
+					rif->ifname, ntohs(pkt->arp.arp_op));
 
 	} while (1);
 }
@@ -595,7 +597,7 @@ void relayd_forward_bcast_packet(struct relayd_interface *from_rif, void *packet
 		if (rif == from_rif || rif->bcast_fd.fd < 0)
 			continue;
 
-		DPRINTF(3, "%s: forwarding broadcast packet to %s\n", from_rif->ifname, rif->ifname);
+		rdx_trace("%s: forwarding broadcast packet to %s", from_rif->ifname, rif->ifname);
 		memcpy(eth->ether_shost, rif->sll.sll_addr, ETH_ALEN);
 		send(rif->bcast_fd.fd, packet, len, 0);
 	}
@@ -672,7 +674,8 @@ static int init_interface(struct relayd_interface *rif)
 	strcpy(ifr.ifr_name, rif->ifname);
 
 	if (ioctl(fd, SIOCGIFHWADDR, &ifr) < 0) {
-		perror("ioctl(SIOCGIFHWADDR)");
+		rdx_err("%s: ioctl(SIOCGIFHWADDR) failed: %s",
+				rif->ifname, strerror(errno));
 		return -1;
 	}
 
@@ -684,7 +687,8 @@ static int init_interface(struct relayd_interface *rif)
 	sll->sll_halen = ETH_ALEN;
 
 	if (ioctl(fd, SIOCGIFINDEX, &ifr) < 0) {
-		perror("ioctl(SIOCGIFINDEX)");
+		rdx_err("%s: ioctl(SIOCGIFINDEX) failed: %s",
+				rif->ifname, strerror(errno));
 		return -1;
 	}
 
@@ -698,7 +702,8 @@ static int init_interface(struct relayd_interface *rif)
 	}
 
 	if (bind(fd, (struct sockaddr *)sll, sizeof(struct sockaddr_ll)) < 0) {
-		perror("bind(ETH_P_ARP)");
+		rdx_err("%s: bind(ETH_P_ARP) failed: %s",
+				rif->ifname, strerror(errno));
 		return -1;
 	}
 
@@ -729,7 +734,8 @@ static int init_interface(struct relayd_interface *rif)
 	setsockopt(fd, SOL_PACKET, PACKET_RECV_TYPE, &pkt_type, sizeof(pkt_type));
 #endif
 	if (bind(fd, (struct sockaddr *)sll, sizeof(struct sockaddr_ll)) < 0) {
-		perror("bind(ETH_P_IP)");
+		rdx_err("%s: bind(ETH_P_IP) failed: %s",
+				rif->ifname, strerror(errno));
 		return -1;
 	}
 
@@ -837,13 +843,13 @@ int relayd_ipv4_init(const struct relayd_config *relayd_config)
 			if (cnt > 0)
 				arp_subnet_count = (size_t)cnt;
 		}
-		DPRINTF(1, "arp-subnet4 (%s): %zu active IPv4 subnet(s)\n",
+		rdx_info("arp-subnet4 (%s): %zu active IPv4 subnet(s)",
 				relayd_config->arp_subnet4_ifname, arp_subnet_count);
 	}
 
 	inet_sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	if (inet_sock < 0) {
-		perror("socket(AF_INET)");
+		rdx_err("socket(AF_INET) failed: %s", strerror(errno));
 		return -1;
 	}
 	if (relayd_rtnl_init() < 0)

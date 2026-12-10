@@ -37,7 +37,7 @@ sudo cmake --install cmake-build-linux --prefix /usr
 可使用以下命令下载并安装：
 
 ```sh
-VERSION=v0.2.3
+VERSION=v0.2.4
 TARGET=x86_64-unknown-linux-musl
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz.sha256"
@@ -58,7 +58,7 @@ TARGET=aarch64-unknown-linux-musl
 每个压缩包只有一个顶层目录，内部为简单的平铺结构：
 
 ```text
-relaydx-v0.2.3-x86_64-unknown-linux-musl/
+relaydx-v0.2.4-x86_64-unknown-linux-musl/
 ├── relaydx
 ├── relaydx.service
 ├── relaydx.default
@@ -91,7 +91,7 @@ sudo relaydx-update
 安装指定版本：
 
 ```sh
-sudo relaydx-update v0.2.3
+sudo relaydx-update v0.2.4
 ```
 
 如果 GitHub 访问较慢或被拦截，可使用会给 GitHub URL 加前缀的加速镜像，
@@ -99,7 +99,7 @@ sudo relaydx-update v0.2.3
 
 ```sh
 sudo relaydx-update --mirror https://ghfast.top
-sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.3
+sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.4
 ```
 
 也可以写进 `/etc/default/relaydx`：
@@ -535,15 +535,40 @@ DHCPv6 模式。
 
 #### `-v`, `--verbose`
 
-增加日志详细程度。可重复（`-v`、`-vv`、…）。
+提高全局基准日志级别，可重复传入：
 
-| 次数 | syslog 掩码 | `DPRINTF` |
-|------|-------------|-----------|
-| 无 | 至 `LOG_WARNING` | 关 |
-| `-v` | 至 `LOG_INFO` | 级别 1 |
-| `-vv` 及以上 | 全部级别 | 对应调试级别 |
+| 选项 | 全局基准级别 | 输出范围 |
+|------|--------------|----------|
+| *（默认）* | `info` | 错误、警告及低频关键生命周期/状态变更（启动就绪 `Relay active`、重载/停止、接口恢复可用、NDP 下游镜像地址增删、RA 旧前缀/路由/RDNSS 废弃、DHCPv6 `IA_NA`/`IA_PD` 租约分配/释放/过期），稳态转发零逐包日志 |
+| `-v` | `debug` | 额外输出邻居学习与老化（`Learned`/`Forgot`、IPv4 主机与 ARP 缓存导入、IPv4 路由增删、DHCPv4 路由选项解析、RS 发送） |
+| `-vv` 及以上 | `trace` | 额外输出逐包 ARP、NDP（`Got a NS`）、RA（`Got a RA`）与 DHCPv4/DHCPv6（`Got DHCPv6 request`）报文跟踪 |
 
-日志写入 syslog（标识 `relaydx`，设施 `LOG_DAEMON`），前台运行时同时输出到 stderr。
+> 说明：与 `0.2.3` 及更早版本相比，默认运行现输出低频 `info` 生命周期/状态日志（如需恢复仅警告与错误的静默模式，请使用 `--log-level warn`）；原先 `-v` 下可见的高频逐包日志（`Got a NS`、`Got a RA`、`Got DHCPv6 request`）现调整至 `-vv`（`trace`）或 `--log-level <subsys>=trace`。
+
+#### `--log-level SPEC`
+
+以逗号分隔的规则（`LEVEL` 或 `TARGET=LEVEL`，从左到右求值，可重复传入）设置全局日志级别或按子系统精细覆盖：
+
+- **级别**：`error`、`warn`（或 `warning`）、`info`、`debug`、`trace`。
+- **子系统**：`core`、`link`、`arp4`、`dhcp4`、`route4`、`ra6`、`dhcp6`、`ia6`、`ndp6`。
+- **分组别名**：`ipv4`（`arp4,dhcp4,route4`）、`ipv6`（`ra6,dhcp6,ia6,ndp6`）、`all`。
+- **求值与覆盖规则**：`-v` 与 `--log-level` 按命令行从左到右依次生效。不带目标名的裸 `LEVEL` 或 `all=LEVEL` 会重设全局基准级别并**清空**此前设置的子系统覆盖（因此应先写全局级别、后写 `SUBSYS=LEVEL`），而 `-v` 仅提升全局基准级别（低于 `debug` 时升至 `debug`，已处于 `debug` 及以上时升至 `trace`），**不会清空**显式指定的 `SUBSYS=LEVEL` 子系统覆盖。
+
+示例：
+
+```sh
+--log-level warn                        # 静默模式：仅输出警告与错误
+--log-level info,ndp6=debug             # 默认 info，同时观察 NDP 邻居路由学习
+--log-level warn,ipv6=info,ndp6=trace   # 仅抓取 NDP 逐包跟踪，屏蔽其余噪声
+```
+
+`relaydx` 会按运行环境自动选择**单一**日志输出通道，避免重复双写或容器内无效 `/dev/log` 调用：
+
+- **终端 / Docker 容器 / 文件重定向**：向 `stderr` 输出带毫秒级本地时间戳的单行文本（`2026-12-10 09:20:00.123 [INFO][ndp6] ...`）。
+- **systemd 前台服务**（`STDERR` 与 `JOURNAL_STREAM` 匹配）：向 `stderr` 输出带原生优先级前缀的单行文本（`<6>[INFO][ndp6] ...`），原生支持 `journalctl -p` 级别过滤且不产生 `LOG_PERROR` 重复行。
+- **`--daemon` 后台守护进程**：转入后台后切换至 `syslog`（标识 `relaydx`，设施 `LOG_DAEMON`）。
+
+所有日志写出均为严格非阻塞模式：当终端暂停输出（`Ctrl-S` / `XOFF`）、管道写满或 `/dev/log` 接收端停滞时，无法立即写入的日志会直接丢弃并累计计数，绝不阻塞单线程转发主循环；待输出端恢复可写后，`relaydx` 会先补齐可能被截断的半行换行，再输出一条 `[WARN][core] Dropped N log message(s) (output sink busy or unavailable)` 汇总提示（若丢弃期间包含 `error` 级别日志则提升为 `[ERROR]`）。
 
 #### `--daemon`
 

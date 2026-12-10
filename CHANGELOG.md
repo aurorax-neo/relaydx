@@ -4,7 +4,13 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.2.4] - 2026-12-10
+
+### 💥 Breaking Changes
+- 调整默认日志级别与 `-v` 粒度映射：默认运行（不传 `-v`）由 `<= 0.2.3` 的仅输出警告/错误调整为 `info`（输出启动就绪、重载/停止、接口可用性、NDP 下游镜像增删、RA 旧前缀废弃及 DHCPv6 `IA_NA`/`IA_PD` 租约变更等低频状态事件，稳态转发零逐包输出；如需恢复仅警告/错误模式，请传入 `--log-level warn`）；单个 `-v` 现映射为 `debug`（邻居/主机/路由学习），原先在 `-v` 下输出的逐包报文日志（如 `Got a NS`、`Got a RA`、`Got DHCPv6 request`）迁移至 `-vv`（`trace`）或 `--log-level <subsys>=trace`
+
+### 🚀 Features
+- 重构统一分级分模块日志系统（`src/log.h`、`src/log.c`）：消除历史 IPv4（`DPRINTF`/`perror`）与 IPv6（`syslog`）日志割裂，统一划分为 5 个级别（`error`、`warn`、`info`、`debug`、`trace`）与 9 个子系统标签（`core`、`link`、`arp4`、`dhcp4`、`route4`、`ra6`、`dhcp6`、`ia6`、`ndp6`，含 `ipv4`/`ipv6`/`all` 分组别名），新增 `--log-level SPEC` 细粒度过滤选项；自动识别容器/终端（带毫秒时间戳 `stderr`）、systemd 前台服务（匹配 `JOURNAL_STREAM` 输出 `<prio>` 原生优先级单通道文本，消除 `LOG_PERROR` 双写重复）与 `--daemon`（非阻塞 `/dev/log` `syslog`）三种单通道输出模式；限流器仅在对应子系统级别启用时计数，新增基于 `uloop_timeout` 的 5 秒窗口到期主动刷出及槽位淘汰/重载/退出兜底刷出（不再依赖下一条同类日志触发抑制摘要）；对终端/PTY（`Ctrl-S` / `XOFF` 流控暂停）、管道与套接字 `stderr` 通过 `/proc/self/fd/2` 独立 `O_NONBLOCK | O_NOCTTY` 文件描述与 `MSG_DONTWAIT | MSG_NOSIGNAL` 实现零副作用非阻塞写出（不篡改父会话共享 `STDERR_FILENO` 阻塞标志，无 `/proc` 且无法重开终端设备时直接非阻塞丢弃不阻塞，后台化时释放终端句柄并跨 `uloop_done()` 保持忽略 `SIGPIPE`），`--daemon` 模式改用非阻塞 `/dev/log` 套接字（支持 `SOCK_DGRAM` ↔ `SOCK_STREAM` 在 `EPROTOTYPE` / 重启下的双向实时切换自愈）消除慢/停滞 `syslog` 接收端阻塞单线程转发的风险，并在输出端恢复可写后由定时器按 `1 s → 30 s` 有界退避主动补齐终端截断半行换行、输出 `Dropped N log message(s) (output sink busy or unavailable)` 丢弃汇总提示；同时为 NDP 下游镜像地址增删补齐经 `rtnl_cmd_socket` 的同步内核 ACK 校验（内核拒绝时不误报 `Mirrored` / `Restored` / `Removed` 且保留待安装状态供恢复后自动重试）及重复残留 `proto 169` 策略规则与单播路由的精确对账计数
 
 ## [0.2.3] - 2026-12-09
 

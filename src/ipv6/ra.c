@@ -24,6 +24,7 @@
 #include <sys/timerfd.h>
 #include <net/route.h>
 
+#define RDX_LOG_SUBSYS RDX_SUBSYS_RA6
 #include "ra.h"
 #include "relaydx.h"
 
@@ -140,14 +141,12 @@ int init_router_discovery_relay(const struct relayd_config *relayd_config)
 	router_discovery_event.socket = open_icmpv6_socket(&filt, &slaves);
 
 	if (router_discovery_event.socket < 0) {
-		syslog(LOG_ERR, "Failed to open RAW-socket: %s",
-				strerror(errno));
+		rdx_err("Failed to open RAW-socket: %s", strerror(errno));
 		return -1;
 	}
 
 	if (!(fp_route = fopen("/proc/net/ipv6_route", "r"))) {
-		syslog(LOG_ERR, "Failed to open routing table: %s",
-				strerror(errno));
+		rdx_err("Failed to open routing table: %s", strerror(errno));
 		close(router_discovery_event.socket);
 		router_discovery_event.socket = -1;
 		return -1;
@@ -161,7 +160,7 @@ int init_router_discovery_relay(const struct relayd_config *relayd_config)
 			iface->timer_rs.handle_event = send_router_advert;
 
 			if (iface->timer_rs.socket < 0) {
-				syslog(LOG_ERR, "Failed to create timer: %s", strerror(errno));
+				rdx_err("Failed to create timer: %s", strerror(errno));
 				goto error;
 			}
 
@@ -494,7 +493,7 @@ static void send_router_advert(struct relayd_event *event)
 	}
 
 	if (!have_public && !config->always_announce_default_router && adv.h.nd_ra_router_lifetime) {
-		syslog(LOG_WARNING, "A default route is present but there is no public prefix "
+		rdx_warn("A default route is present but there is no public prefix "
 				"on %s thus we don't announce a default route!", iface->ifname);
 		adv.h.nd_ra_router_lifetime = 0;
 	}
@@ -608,7 +607,7 @@ static void forward_router_solicitation(const struct relayd_interface *iface)
 	struct sockaddr_in6 all_routers =
 		{AF_INET6, 0, 0, ALL_IPV6_ROUTERS, iface->ifindex};
 
-	syslog(LOG_NOTICE, "Sending RS to %s", iface->ifname);
+	rdx_debug("Sending RS to %s", iface->ifname);
 	bind_icmp6_socket(iface);
 	relayd_forward_packet(router_discovery_event.socket,
 			&all_routers, &iov, 1, iface);
@@ -698,7 +697,7 @@ static void ra_cache_insert(const struct cached_ra_item *item)
 	}
 	if (ra_cache_count >= ARRAY_SIZE(ra_cache)) {
 		if (!ra_cache_full_logged) {
-			syslog(LOG_WARNING, "RA relay cache full (%zu entries); further "
+			rdx_warn("RA relay cache full (%zu entries); further "
 					"upstream prefixes will not be tracked for deprecation",
 					ARRAY_SIZE(ra_cache));
 			ra_cache_full_logged = true;
@@ -798,7 +797,7 @@ static void send_deprecation_chunk(uint8_t base_flags,
 			p->nd_opt_pi_valid_time = 0;
 			p->nd_opt_pi_preferred_time = 0;
 			p->nd_opt_pi_prefix = it->addr;
-			syslog(LOG_NOTICE, "Deprecating stale IPv6 prefix %s/%u downstream",
+			rdx_info("Deprecating stale IPv6 prefix %s/%u downstream",
 					buf, it->prefix_len);
 		} else if (it->kind == RA_ITEM_RIO) {
 			struct ra_rio_opt *r = &rios[rio_cnt++];
@@ -809,11 +808,11 @@ static void send_deprecation_chunk(uint8_t base_flags,
 			r->flags = it->flags;
 			r->lifetime = 0;
 			r->prefix = it->addr;
-			syslog(LOG_NOTICE, "Deprecating stale IPv6 route %s/%u downstream",
+			rdx_info("Deprecating stale IPv6 route %s/%u downstream",
 					buf, it->prefix_len);
 		} else if (it->kind == RA_ITEM_RDNSS) {
 			rdnss.addrs[rdnss_cnt++] = it->addr;
-			syslog(LOG_NOTICE, "Deprecating stale IPv6 DNS server %s downstream",
+			rdx_info("Deprecating stale IPv6 DNS server %s downstream",
 					buf);
 		}
 	}
@@ -1021,7 +1020,12 @@ static void forward_router_advertisement(uint8_t *data, size_t len,
 		}
 	}
 
-	syslog(LOG_NOTICE, "Got a RA");
+	if (rdx_log_enabled(RDX_SUBSYS_RA6, RDX_LOG_TRACE)) {
+		char rbuf[INET6_ADDRSTRLEN] = "?";
+		if (router)
+			inet_ntop(AF_INET6, router, rbuf, sizeof(rbuf));
+		rdx_trace("Got a RA from %s on %s", rbuf, config->master.ifname);
+	}
 
 	if (config->enable_dhcpv6_server) // Announce stateless DHCP
 		adv->nd_ra_flags_reserved |= ND_RA_FLAG_OTHER;

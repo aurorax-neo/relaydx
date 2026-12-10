@@ -25,6 +25,7 @@
 
 #include <linux/fib_rules.h>
 
+#define RDX_LOG_SUBSYS RDX_SUBSYS_ROUTE4
 #include "relaydx.h"
 
 #define NLMSG_ALIGNTO        4U
@@ -46,7 +47,8 @@ static void rtnl_flush(void)
 
 	ret = write(fd, "-1", 2);
 	if (ret != 2)
-		perror("write");
+		rdx_warn_rl("ipv4-route-flush",
+				"Failed to flush IPv4 route cache: %s", strerror(errno));
 	close(fd);
 }
 
@@ -259,7 +261,7 @@ rtnl_route_request(struct relayd_interface *rif, struct relayd_host *host,
 		ifname = rif->ifname;
 
 	if (route) {
-		DPRINTF(2, "%s: %s route to "IP_FMT"/%d via "IP_FMT" (%s)\n", ifname,
+		rdx_debug("%s: %s route to "IP_FMT"/%d via "IP_FMT" (%s)", ifname,
 			add ? "add" : "del", IP_BUF(route->dest), route->mask,
 			IP_BUF(host->ipaddr), host->rif->ifname);
 
@@ -268,7 +270,7 @@ rtnl_route_request(struct relayd_interface *rif, struct relayd_host *host,
 			addr = rtnl_add_addr(addr, &pktlen, RTA_DST, route->dest);
 		addr = rtnl_add_addr(addr, &pktlen, RTA_GATEWAY, host->ipaddr);
 	} else {
-		DPRINTF(2, "%s: %s host route to "IP_FMT" (%s)\n", ifname,
+		rdx_debug("%s: %s host route to "IP_FMT" (%s)", ifname,
 			add ? "add" : "del", IP_BUF(host->ipaddr), host->rif->ifname);
 		addr = rtnl_add_addr(addr, &pktlen, RTA_DST, host->ipaddr);
 		req.rt.rtm_dst_len = 32;
@@ -358,7 +360,7 @@ found_interface:
 	if (!memcmp(lladdr, "\x00\x00\x00\x00\x00\x00", ETH_ALEN))
 		return;
 
-	DPRINTF(1, "%s: Found ARP cache entry for host "IP_FMT" ("MAC_FMT")\n",
+	rdx_debug("%s: Found ARP cache entry for host "IP_FMT" ("MAC_FMT")",
 		rif->ifname, IP_BUF(ipaddr), MAC_BUF(lladdr));
 	relayd_refresh_host(rif, lladdr, ipaddr);
 }
@@ -371,7 +373,7 @@ static void rtnl_parse_packet(void *data, int len)
 		if (h->nlmsg_type == NLMSG_ERROR) {
 			struct nlmsgerr *error = NLMSG_DATA(h);
 			if (error->error)
-				relaydx_log_ratelimited(LOG_WARNING, "ipv4-netlink",
+				rdx_warn_rl("ipv4-netlink",
 						"IPv4 netlink operation failed: %s",
 						strerror(-error->error));
 			continue;
@@ -451,14 +453,14 @@ int relayd_rtnl_init(void)
 
 	rtnl_sock.fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
 	if (rtnl_sock.fd < 0) {
-		perror("socket(AF_NETLINK)");
+		rdx_err("Failed to open IPv4 netlink socket: %s", strerror(errno));
 		return -1;
 	}
 
 	snl_local.nl_family = AF_NETLINK;
 
 	if (bind(rtnl_sock.fd, (struct sockaddr *) &snl_local, sizeof(struct sockaddr_nl)) < 0) {
-		perror("bind");
+		rdx_err("Failed to bind IPv4 netlink socket: %s", strerror(errno));
 		close(rtnl_sock.fd);
 		rtnl_sock.fd = -1;
 		return -1;

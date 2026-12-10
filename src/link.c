@@ -11,6 +11,7 @@
 
 #include <linux/if_link.h>
 
+#define RDX_LOG_SUBSYS RDX_SUBSYS_LINK
 #include "relaydx.h"
 
 #define MAX_TRACKED_MASTER_V6 32
@@ -281,7 +282,7 @@ static bool compute_addr_fingerprint(struct addr_fingerprint *out)
 							slot->prefixlen = ifa->ifa_prefixlen;
 							slot->addr = *addr6;
 						} else if (!master_v6_cap_logged) {
-							syslog(LOG_WARNING, "Upstream has more than %d global "
+							rdx_warn("Upstream has more than %d global "
 									"IPv6 addresses; extra addresses are not "
 									"tracked for reload", MAX_TRACKED_MASTER_V6);
 							master_v6_cap_logged = true;
@@ -339,7 +340,7 @@ static void handle_link_messages(struct uloop_fd *fd, unsigned int events)
 				continue;
 			}
 			if (errno != EAGAIN && errno != EWOULDBLOCK)
-				syslog(LOG_ERR, "Interface monitor receive failed: %s",
+				rdx_err("Interface monitor receive failed: %s",
 						strerror(errno));
 			break;
 		}
@@ -379,7 +380,7 @@ static void handle_link_messages(struct uloop_fd *fd, unsigned int events)
 	}
 
 	if (overflowed) {
-		syslog(LOG_WARNING, "Interface monitor overflowed; resynchronizing");
+		rdx_warn("Interface monitor overflowed; resynchronizing");
 		if (event_callback)
 			event_callback(false, true, event_context);
 		return;
@@ -479,8 +480,11 @@ bool relayd_link_watch_addr_changed(void)
 		return true;
 	if (current.count != baseline_fp.count ||
 			current.xor_hash != baseline_fp.xor_hash ||
-			current.sum_hash != baseline_fp.sum_hash)
+			current.sum_hash != baseline_fp.sum_hash) {
+		rdx_debug("Effective address fingerprint changed (%zu -> %zu); "
+				"scheduling reload", baseline_fp.count, current.count);
 		return true;
+	}
 
 	/*
 	 * Reload if any previously active global/ULA IPv6 address on master
@@ -489,8 +493,11 @@ bool relayd_link_watch_addr_changed(void)
 	 * into baseline_fp without tearing down active sessions.
 	 */
 	for (size_t i = 0; i < baseline_fp.master_v6_count; ++i) {
-		if (!master_v6_contains(&current, &baseline_fp.master_v6[i]))
+		if (!master_v6_contains(&current, &baseline_fp.master_v6[i])) {
+			rdx_debug("Tracked upstream IPv6 address removed or deprecated; "
+					"scheduling reload");
 			return true;
+		}
 	}
 	if (current.master_v6_count > baseline_fp.master_v6_count) {
 		memcpy(baseline_fp.master_v6, current.master_v6,

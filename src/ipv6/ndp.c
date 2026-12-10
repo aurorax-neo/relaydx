@@ -30,6 +30,7 @@
 #include <linux/fib_rules.h>
 #include <linux/rtnetlink.h>
 #include <linux/filter.h>
+#define RDX_LOG_SUBSYS RDX_SUBSYS_NDP6
 #include "ra.h"
 #include "ndp.h"
 
@@ -300,7 +301,14 @@ static void mask_ipv6_prefix(struct in6_addr *dst, const struct in6_addr *src,
 	}
 }
 
-static void send_mirrored_newaddr(int sock, int ifindex,
+union nl_rule_buf {
+	struct nlmsghdr nh;
+	uint8_t raw[256];
+};
+
+static int rtnl_rule_talk_ack(int sock, union nl_rule_buf *u, size_t len);
+
+static int send_mirrored_newaddr(int sock, int ifindex,
 		const struct in6_addr *addr, uint8_t prefixlen, uint8_t scope,
 		uint32_t master_flags, const struct ifa_cacheinfo *ci, bool replace)
 {
@@ -359,16 +367,28 @@ static void send_mirrored_newaddr(int sock, int ifindex,
 	size_t req_len = ci ? sizeof(req) :
 			offsetof(struct mirrored_newaddr_req, rta_ci);
 
+	if (ifindex <= 0 || !addr)
+		return -EINVAL;
 	if (ci) {
 		req.ci.ifa_prefered = ci->ifa_prefered;
 		req.ci.ifa_valid = ci->ifa_valid;
 	}
 	req.nh.nlmsg_len = (uint32_t)req_len;
-	if (sock >= 0 && ifindex > 0)
-		send(sock, &req, req_len, MSG_DONTWAIT);
+	if (rtnl_cmd_socket >= 0) {
+		union nl_rule_buf u;
+
+		req.nh.nlmsg_flags |= NLM_F_ACK;
+		memset(&u, 0, sizeof(u));
+		memcpy(u.raw, &req, req_len);
+		return rtnl_rule_talk_ack(rtnl_cmd_socket, &u, req_len);
+	}
+	if (sock < 0)
+		return -EBADF;
+	return (send(sock, &req, req_len, MSG_DONTWAIT) == (ssize_t)req_len) ?
+			0 : -errno;
 }
 
-static void send_mirrored_deladdr(int sock, int ifindex,
+static int send_mirrored_deladdr(int sock, int ifindex,
 		const struct in6_addr *addr, uint8_t prefixlen)
 {
 	struct {
@@ -395,14 +415,21 @@ static void send_mirrored_deladdr(int sock, int ifindex,
 		.addr = *addr,
 	};
 
-	if (sock >= 0 && ifindex > 0)
-		send(sock, &req, sizeof(req), MSG_DONTWAIT);
-}
+	if (ifindex <= 0 || !addr)
+		return -EINVAL;
+	if (rtnl_cmd_socket >= 0) {
+		union nl_rule_buf u;
 
-union nl_rule_buf {
-	struct nlmsghdr nh;
-	uint8_t raw[256];
-};
+		req.nh.nlmsg_flags |= NLM_F_ACK;
+		memset(&u, 0, sizeof(u));
+		memcpy(u.raw, &req, sizeof(req));
+		return rtnl_rule_talk_ack(rtnl_cmd_socket, &u, sizeof(req));
+	}
+	if (sock < 0)
+		return -EBADF;
+	return (send(sock, &req, sizeof(req), MSG_DONTWAIT) == (ssize_t)sizeof(req)) ?
+			0 : -errno;
+}
 
 static void append_rta(uint8_t *buf, size_t cap, size_t *len, uint16_t type,
 		const void *data, size_t alen)
@@ -1008,8 +1035,8 @@ static int inspect_slave_oif_rule_slot(int cmd_sock, const char *ifname,
 			&q, out);
 }
 
-static int delete_clean_slave_oif_rule(int cmd_sock, const char *ifname,
-		uint32_t table)
+static int delete_clean_slave_oif_rule_counted(int cmd_sock, const char *ifname,
+		uint32_t table, size_t *deleted_out)
 {
 	if (cmd_sock < 0 || !ifname || !ifname[0])
 		return -EINVAL;
@@ -1027,6 +1054,8 @@ static int delete_clean_slave_oif_rule(int cmd_sock, const char *ifname,
 			return -EBUSY;
 
 		rc = send_slave_oif_rule(cmd_sock, ifname, table, false);
+		if (rc == 0 && deleted_out)
+			(*deleted_out)++;
 		if (rc < 0 && rc != -ENOENT && rc != -ESRCH && rc != -ENODEV)
 			return rc;
 		if (slot.exact_count <= 1)
@@ -1034,6 +1063,12 @@ static int delete_clean_slave_oif_rule(int cmd_sock, const char *ifname,
 	}
 
 	return -EBUSY;
+}
+
+static int delete_clean_slave_oif_rule(int cmd_sock, const char *ifname,
+		uint32_t table)
+{
+	return delete_clean_slave_oif_rule_counted(cmd_sock, ifname, table, NULL);
 }
 
 static int install_slave_oif_rule(int cmd_sock, const char *ifname,
@@ -1067,9 +1102,10 @@ static int install_slave_oif_rule(int cmd_sock, const char *ifname,
 	return 0;
 }
 
-static int delete_clean_master_single_prefix_rule(int cmd_sock,
+static int delete_clean_master_single_prefix_rule_counted(int cmd_sock,
 		const char *ifname, const struct in6_addr *prefix, uint8_t prefixlen,
-		uint32_t prio, uint32_t table, int32_t suppress_plen)
+		uint32_t prio, uint32_t table, int32_t suppress_plen,
+		size_t *deleted_out)
 {
 	if (cmd_sock < 0 || !ifname || !ifname[0] || !prefix ||
 			prefixlen == 0 || prefixlen >= 128)
@@ -1089,6 +1125,8 @@ static int delete_clean_master_single_prefix_rule(int cmd_sock,
 
 		rc = send_master_single_prefix_rule(cmd_sock, ifname, prefix,
 				prefixlen, prio, table, suppress_plen, false);
+		if (rc == 0 && deleted_out)
+			(*deleted_out)++;
 		if (rc < 0 && rc != -ENOENT && rc != -ESRCH && rc != -ENODEV)
 			return rc;
 		if (slot.exact_count <= 1)
@@ -1096,6 +1134,14 @@ static int delete_clean_master_single_prefix_rule(int cmd_sock,
 	}
 
 	return -EBUSY;
+}
+
+static int delete_clean_master_single_prefix_rule(int cmd_sock,
+		const char *ifname, const struct in6_addr *prefix, uint8_t prefixlen,
+		uint32_t prio, uint32_t table, int32_t suppress_plen)
+{
+	return delete_clean_master_single_prefix_rule_counted(cmd_sock, ifname,
+			prefix, prefixlen, prio, table, suppress_plen, NULL);
 }
 
 static bool lookup_rule_confirmed_absent(int cmd_sock, const char *ifname,
@@ -1207,7 +1253,7 @@ static int install_master_prefix_rules(int cmd_sock, const char *ifname,
 				char pbuf[INET6_ADDRSTRLEN];
 
 				inet_ntop(AF_INET6, prefix, pbuf, sizeof(pbuf));
-				syslog(LOG_WARNING, "Failed to protect main-table routes "
+				rdx_warn("Failed to protect main-table routes "
 						"for %s/%u on %s: %s", pbuf, prefixlen, ifname,
 						strerror(-rc1));
 			}
@@ -1352,8 +1398,6 @@ static int send_slave_prefix_route(int sock, int ifindex, uint32_t table,
 	if (rtnl_cmd_socket >= 0) {
 		int rc = rtnl_rule_talk_ack(rtnl_cmd_socket, &u, len);
 
-		if (!add && (rc == -ESRCH || rc == -ENOENT || rc == -ENODEV))
-			return 0;
 		if (add && rc == -EEXIST)
 			return 0;
 		return rc;
@@ -1813,7 +1857,7 @@ static void refresh_master_prefix_rule(const struct in6_addr *prefix,
 			free_master_prefix_rule(mr);
 		}
 		if (rc < 0) {
-			relaydx_log_ratelimited(LOG_WARNING, "ndp-master-rule",
+			rdx_warn_rl("ndp-master-rule",
 					"Failed to install upstream IPv6 NDP FIB rule pair on %s: %s",
 					mname, strerror(-rc));
 		}
@@ -1987,7 +2031,7 @@ static void heal_master_prefix_on_rule_del(const struct in6_addr *raw_dst,
 			withdraw_master_prefix_rules(rtnl_cmd_socket, mname, &pfx,
 					route_plen, &mr->suppress_owned, &mr->lookup_owned);
 			schedule_master_prefix_rule_heal(mr);
-			relaydx_log_ratelimited(LOG_WARNING, "ndp-master-rule-loop",
+			rdx_warn_rl("ndp-master-rule-loop",
 					"Repeated deletion of IPv6 NDP ingress rule on %s; "
 					"pausing self-healing before backoff retry",
 					mname);
@@ -2045,7 +2089,7 @@ static void heal_master_prefix_on_rule_del(const struct in6_addr *raw_dst,
 					mr->lookup_owned = false;
 				schedule_master_prefix_rule_heal(mr);
 			}
-			relaydx_log_ratelimited(LOG_WARNING, "ndp-master-rule-loop",
+			rdx_warn_rl("ndp-master-rule-loop",
 					"Repeated deletion of IPv6 main-table protection rule "
 					"on %s; withdrew NDP ingress rule and scheduled backoff retry",
 					mname);
@@ -2106,7 +2150,7 @@ static bool sync_slave_oif_rule(struct slave_oif_rule *sr, bool kick_ll_probes)
 			&sr->owned);
 	sr->installed = (rc == 0);
 	if (rc < 0) {
-		relaydx_log_ratelimited(LOG_WARNING, "ndp-slave-rule",
+		rdx_warn_rl("ndp-slave-rule",
 				"Failed to install downstream IPv6 NDP FIB rule on %s: %s",
 				sr->ifname, strerror(-rc));
 		return false;
@@ -2413,7 +2457,7 @@ static bool restore_missing_slave_prefix_route(int ifindex,
 				NDP_SELF_HEAL_WINDOW_SEC)) {
 			if (sr->route_heal_count >= NDP_SELF_HEAL_MAX_BURST) {
 				schedule_slave_route_heal(sr);
-				relaydx_log_ratelimited(LOG_WARNING, "ndp-slave-route-loop",
+				rdx_warn_rl("ndp-slave-route-loop",
 						"Repeated deletion of IPv6 NDP probe route on %s; "
 						"pausing restoration before backoff retry",
 						sr->ifname);
@@ -2905,9 +2949,18 @@ static void sync_mirrored_slave_addr(int sock, int ifindex,
 			list_del(&entry->head);
 			free(entry);
 			if (was_installed) {
-				send_mirrored_deladdr(sock, ifindex, own_addr, installed_plen);
+				int drc = send_mirrored_deladdr(sock, ifindex, own_addr,
+						installed_plen);
 				if (siface)
 					siface->global6_cached = false;
+				if (drc == 0 &&
+						rdx_log_enabled(RDX_SUBSYS_NDP6, RDX_LOG_INFO)) {
+					char abuf[INET6_ADDRSTRLEN];
+					if (inet_ntop(AF_INET6, own_addr, abuf, sizeof(abuf)))
+						rdx_info("Removed mirrored address %s/%u from %s",
+								abuf, (unsigned int)installed_plen,
+								siface ? siface->ifname : "?");
+				}
 			}
 			if (old_rplen > 0)
 				refresh_slave_prefix_route(sock, ifindex, &old_pfx, old_rplen);
@@ -2966,19 +3019,46 @@ static void sync_mirrored_slave_addr(int sock, int ifindex,
 
 	if (!is_foreign_slave_addr(ifindex, own_addr)) {
 		if (addr_ready) {
+			bool newly_installed;
+			int mrc;
+
 			if (entry->addr_installed && entry->addr_prefixlen != addr_plen) {
 				send_mirrored_deladdr(sock, ifindex, own_addr,
 						entry->addr_prefixlen);
 				entry->addr_installed = false;
 			}
-			if (!entry->addr_installed)
+			newly_installed = !entry->addr_installed;
+			if (newly_installed)
 				entry->slave_dad_failed = false;
-			send_mirrored_newaddr(sock, ifindex, own_addr, addr_plen, scope,
-					master_flags, ci, entry->addr_installed);
+			mrc = send_mirrored_newaddr(sock, ifindex, own_addr, addr_plen,
+					scope, master_flags, ci, entry->addr_installed);
 			entry->addr_prefixlen = addr_plen;
-			entry->addr_installed = true;
-			if (siface)
-				siface->global6_cached = false;
+			if (mrc == 0) {
+				entry->addr_installed = true;
+				if (siface)
+					siface->global6_cached = false;
+				if (newly_installed &&
+						rdx_log_enabled(RDX_SUBSYS_NDP6, RDX_LOG_INFO)) {
+					char abuf[INET6_ADDRSTRLEN];
+					if (inet_ntop(AF_INET6, own_addr, abuf, sizeof(abuf)))
+						rdx_info("Mirrored %s/%u onto %s",
+								abuf, (unsigned int)addr_plen,
+								siface ? siface->ifname : "?");
+				}
+			} else {
+				if (newly_installed || mrc == -EACCES || mrc == -ENODEV)
+					entry->addr_installed = false;
+				if (mrc != -EEXIST &&
+						rdx_log_enabled(RDX_SUBSYS_NDP6, RDX_LOG_WARN)) {
+					char abuf[INET6_ADDRSTRLEN];
+					if (inet_ntop(AF_INET6, own_addr, abuf, sizeof(abuf)))
+						rdx_warn_rl("ndp-mirror-addr",
+								"Failed to mirror %s/%u onto %s: %s",
+								abuf, (unsigned int)addr_plen,
+								siface ? siface->ifname : "?",
+								strerror(-mrc));
+				}
+			}
 		} else if (!entry->addr_installed) {
 			entry->addr_prefixlen = addr_plen;
 		}
@@ -3074,11 +3154,30 @@ static bool restore_mirrored_slave_addr(int sock, int ifindex,
 			ci_ptr = &ci_buf;
 		}
 
-		send_mirrored_newaddr(sock, ifindex, &entry->addr,
+		int mrc = send_mirrored_newaddr(sock, ifindex, &entry->addr,
 				entry->addr_prefixlen, entry->scope, entry->master_flags,
 				ci_ptr, false);
+		if (mrc < 0) {
+			if (mrc != -EEXIST &&
+					rdx_log_enabled(RDX_SUBSYS_NDP6, RDX_LOG_WARN)) {
+				char abuf[INET6_ADDRSTRLEN];
+				if (inet_ntop(AF_INET6, &entry->addr, abuf, sizeof(abuf)))
+					rdx_warn_rl("ndp-mirror-addr",
+							"Failed to restore mirrored address %s/%u on %s: %s",
+							abuf, (unsigned int)entry->addr_prefixlen,
+							siface->ifname, strerror(-mrc));
+			}
+			return false;
+		}
 		entry->addr_installed = true;
 		siface->global6_cached = false;
+		if (rdx_log_enabled(RDX_SUBSYS_NDP6, RDX_LOG_INFO)) {
+			char abuf[INET6_ADDRSTRLEN];
+			if (inet_ntop(AF_INET6, &entry->addr, abuf, sizeof(abuf)))
+				rdx_info("Restored mirrored address %s/%u on %s",
+						abuf, (unsigned int)entry->addr_prefixlen,
+						siface->ifname);
+		}
 		if (entry->route_prefixlen > 0)
 			refresh_slave_prefix_route(sock, ifindex, &entry->route_prefix,
 					entry->route_prefixlen);
@@ -3157,7 +3256,7 @@ static int rtnl_sync_dump(uint16_t nlmsg_type, const char *what)
 			sizeof(addr_req) : sizeof(neigh_req);
 
 	if (send(rtnl_event.socket, req, req_len, 0) != (ssize_t)req_len) {
-		syslog(LOG_ERR, "Failed to request initial IPv6 %s dump: %s",
+		rdx_err("Failed to request initial IPv6 %s dump: %s",
 				what, strerror(errno));
 		return -1;
 	}
@@ -3170,7 +3269,7 @@ static int rtnl_sync_dump(uint16_t nlmsg_type, const char *what)
 		if (len < 0) {
 			if (errno == EINTR || errno == ENOBUFS)
 				continue;
-			syslog(LOG_ERR, "Failed to read initial IPv6 %s dump: %s",
+			rdx_err("Failed to read initial IPv6 %s dump: %s",
 					what, strerror(errno));
 			return -1;
 		}
@@ -3187,7 +3286,7 @@ static int rtnl_sync_dump(uint16_t nlmsg_type, const char *what)
 				if (NLMSG_PAYLOAD(nh, 0) >= sizeof(struct nlmsgerr)) {
 					const struct nlmsgerr *err = NLMSG_DATA(nh);
 					if (err->error < 0) {
-						syslog(LOG_ERR, "Initial IPv6 %s dump failed: %s",
+						rdx_err("Initial IPv6 %s dump failed: %s",
 								what, strerror(-err->error));
 						status = -1;
 					}
@@ -3232,6 +3331,10 @@ static void rtnl_drain_pending(void)
 			sync_all_slave_prefix_routes();
 	}
 }
+
+static size_t reconciled_stale_rules;
+static size_t reconciled_stale_routes;
+static size_t reconciled_stale_addrs;
 
 /*
  * Reconcile leftover state on configured downstream (-d) interfaces before
@@ -3301,7 +3404,7 @@ retry_dump:
 	req.nh.nlmsg_seq = seq;
 	interrupted = false;
 	if (send(cmd_sock, &req, sizeof(req), 0) != (ssize_t)sizeof(req)) {
-		syslog(LOG_ERR, "Failed to request IPv6 FIB rule reconciliation dump: %s",
+		rdx_err("Failed to request IPv6 FIB rule reconciliation dump: %s",
 				strerror(errno));
 		close(cmd_sock);
 		return -1;
@@ -3314,7 +3417,7 @@ retry_dump:
 		if (len < 0) {
 			if (errno == EINTR || errno == ENOBUFS)
 				continue;
-			syslog(LOG_ERR, "Failed to read IPv6 FIB rule reconciliation dump: %s",
+			rdx_err("Failed to read IPv6 FIB rule reconciliation dump: %s",
 					strerror(errno));
 			status = -1;
 			break;
@@ -3336,8 +3439,7 @@ retry_dump:
 				if (NLMSG_PAYLOAD(nh, 0) >= sizeof(struct nlmsgerr)) {
 					const struct nlmsgerr *err = NLMSG_DATA(nh);
 					if (err->error < 0) {
-						syslog(LOG_ERR,
-								"IPv6 FIB rule reconciliation dump failed: %s",
+						rdx_err("IPv6 FIB rule reconciliation dump failed: %s",
 								strerror(-err->error));
 						status = -1;
 					}
@@ -3486,7 +3588,7 @@ retry_dump:
 		}
 		if (++attempt < 4)
 			goto retry_dump;
-		syslog(LOG_WARNING, "IPv6 FIB rule reconciliation dump kept being "
+		rdx_warn("IPv6 FIB rule reconciliation dump kept being "
 				"interrupted; leaving stale rules untouched");
 		status = -1;
 	}
@@ -3503,9 +3605,10 @@ retry_dump:
 
 			if (!sr->is_master_rule || r_table == RT_TABLE_MAIN)
 				continue;
-			delete_clean_master_single_prefix_rule(cmd_sock, sr->iif,
+			delete_clean_master_single_prefix_rule_counted(cmd_sock, sr->iif,
 					&sr->dst, sr->frh_dst_len,
-					sr->has_prio ? sr->prio : 0U, r_table, s_plen);
+					sr->has_prio ? sr->prio : 0U, r_table, s_plen,
+					&reconciled_stale_rules);
 		}
 	}
 
@@ -3521,13 +3624,14 @@ retry_dump:
 
 					if (lookup_rule_confirmed_absent(cmd_sock, sr->iif,
 							&sr->dst, sr->frh_dst_len, s_prio + 1U)) {
-						delete_clean_master_single_prefix_rule(cmd_sock,
+						delete_clean_master_single_prefix_rule_counted(cmd_sock,
 								sr->iif, &sr->dst, sr->frh_dst_len, s_prio,
-								r_table, s_plen);
+								r_table, s_plen, &reconciled_stale_rules);
 					}
 				}
 			} else {
-				delete_clean_slave_oif_rule(cmd_sock, sr->oif, r_table);
+				delete_clean_slave_oif_rule_counted(cmd_sock, sr->oif, r_table,
+						&reconciled_stale_rules);
 			}
 		}
 		list_del(&sr->head);
@@ -3566,7 +3670,7 @@ static int purge_stale_slave_routes(void)
 	};
 
 	if (send(rtnl_event.socket, &req, sizeof(req), 0) != (ssize_t)sizeof(req)) {
-		syslog(LOG_ERR, "Failed to request IPv6 route reconciliation dump: %s",
+		rdx_err("Failed to request IPv6 route reconciliation dump: %s",
 				strerror(errno));
 		return -1;
 	}
@@ -3578,7 +3682,7 @@ static int purge_stale_slave_routes(void)
 		if (len < 0) {
 			if (errno == EINTR || errno == ENOBUFS)
 				continue;
-			syslog(LOG_ERR, "Failed to read IPv6 route reconciliation dump: %s",
+			rdx_err("Failed to read IPv6 route reconciliation dump: %s",
 					strerror(errno));
 			status = -1;
 			break;
@@ -3598,8 +3702,7 @@ static int purge_stale_slave_routes(void)
 				if (NLMSG_PAYLOAD(nh, 0) >= sizeof(struct nlmsgerr)) {
 					const struct nlmsgerr *err = NLMSG_DATA(nh);
 					if (err->error < 0) {
-						syslog(LOG_ERR,
-								"IPv6 route reconciliation dump failed: %s",
+						rdx_err("IPv6 route reconciliation dump failed: %s",
 								strerror(-err->error));
 						status = -1;
 					}
@@ -3615,6 +3718,9 @@ static int purge_stale_slave_routes(void)
 			const struct rtmsg *rtm = NLMSG_DATA(nh);
 			if (rtm->rtm_family != AF_INET6 ||
 					rtm->rtm_protocol != RTPROT_RELAYDX ||
+					rtm->rtm_src_len != 0 ||
+					rtm->rtm_type != RTN_UNICAST ||
+					(rtm->rtm_flags & RTM_F_CLONED) ||
 					rtm->rtm_dst_len == 0 || rtm->rtm_dst_len > 128)
 				continue;
 
@@ -3655,15 +3761,28 @@ static int purge_stale_slave_routes(void)
 					rtm->rtm_dst_len == 128 && !has_gw);
 
 			if ((stale_probe_route || stale_host_route) && has_dst && oif > 0) {
-				sr = calloc(1, sizeof(*sr));
-				if (!sr)
-					continue;
-				sr->ifindex = (int)oif;
-				sr->table = table;
-				sr->dst = dst;
-				sr->dst_len = rtm->rtm_dst_len;
-				sr->prio = prio;
-				list_add_tail(&sr->head, &stale_routes);
+				bool dup = false;
+
+				list_for_each_entry(tmp, &stale_routes, head) {
+					if (tmp->ifindex == (int)oif && tmp->table == table &&
+							tmp->dst_len == rtm->rtm_dst_len &&
+							tmp->prio == prio &&
+							IN6_ARE_ADDR_EQUAL(&tmp->dst, &dst)) {
+						dup = true;
+						break;
+					}
+				}
+				if (!dup) {
+					sr = calloc(1, sizeof(*sr));
+					if (!sr)
+						continue;
+					sr->ifindex = (int)oif;
+					sr->table = table;
+					sr->dst = dst;
+					sr->dst_len = rtm->rtm_dst_len;
+					sr->prio = prio;
+					list_add_tail(&sr->head, &stale_routes);
+				}
 			}
 		}
 		if (done)
@@ -3671,9 +3790,12 @@ static int purge_stale_slave_routes(void)
 	}
 
 	list_for_each_entry_safe(sr, tmp, &stale_routes, head) {
-		if (status == 0)
-			send_slave_prefix_route(rtnl_event.socket, sr->ifindex, sr->table,
-					&sr->dst, sr->dst_len, sr->prio, 0, false);
+		if (status == 0) {
+			if (send_slave_prefix_route(rtnl_event.socket, sr->ifindex,
+					sr->table, &sr->dst, sr->dst_len, sr->prio, 0,
+					false) == 0)
+				reconciled_stale_routes++;
+		}
 		list_del(&sr->head);
 		free(sr);
 	}
@@ -3698,7 +3820,7 @@ static int pre_scan_slave_addrs(void)
 	};
 
 	if (send(rtnl_event.socket, &req, sizeof(req), 0) != (ssize_t)sizeof(req)) {
-		syslog(LOG_ERR, "Failed to request downstream IPv6 address scan: %s",
+		rdx_err("Failed to request downstream IPv6 address scan: %s",
 				strerror(errno));
 		return -1;
 	}
@@ -3711,7 +3833,7 @@ static int pre_scan_slave_addrs(void)
 		if (len < 0) {
 			if (errno == EINTR || errno == ENOBUFS)
 				continue;
-			syslog(LOG_ERR, "Failed to read downstream IPv6 address scan: %s",
+			rdx_err("Failed to read downstream IPv6 address scan: %s",
 					strerror(errno));
 			return -1;
 		}
@@ -3730,8 +3852,7 @@ static int pre_scan_slave_addrs(void)
 				if (NLMSG_PAYLOAD(nh, 0) >= sizeof(struct nlmsgerr)) {
 					const struct nlmsgerr *err = NLMSG_DATA(nh);
 					if (err->error < 0) {
-						syslog(LOG_ERR,
-								"Downstream IPv6 address scan failed: %s",
+						rdx_err("Downstream IPv6 address scan failed: %s",
 								strerror(-err->error));
 						status = -1;
 					}
@@ -3796,8 +3917,9 @@ static int pre_scan_slave_addrs(void)
 					struct relayd_interface *oiface =
 							relayd_get_interface_by_index((int)ifa->ifa_index);
 
-					send_mirrored_deladdr(rtnl_event.socket,
-							(int)ifa->ifa_index, own_addr, plen);
+					if (send_mirrored_deladdr(rtnl_event.socket,
+							(int)ifa->ifa_index, own_addr, plen) == 0)
+						reconciled_stale_addrs++;
 					if (oiface)
 						oiface->global6_cached = false;
 					continue;
@@ -3837,11 +3959,23 @@ static void sweep_stale_mirrored_addrs(void)
 	list_for_each_entry_safe(entry, tmp, &mirrored_addrs, head) {
 		if (!entry->stale)
 			continue;
-		if (entry->addr_installed)
-			send_mirrored_deladdr(rtnl_event.socket, entry->ifindex,
-					&entry->addr, entry->addr_prefixlen);
+		if (entry->addr_installed) {
+			if (send_mirrored_deladdr(rtnl_event.socket, entry->ifindex,
+					&entry->addr, entry->addr_prefixlen) == 0)
+				reconciled_stale_addrs++;
+		}
 		list_del(&entry->head);
 		free(entry);
+	}
+	if (reconciled_stale_rules || reconciled_stale_routes ||
+			reconciled_stale_addrs) {
+		rdx_info("Reconciled stale IPv6 NDP state (%zu FIB rules, %zu routes, "
+				"%zu mirrored addresses)",
+				reconciled_stale_rules, reconciled_stale_routes,
+				reconciled_stale_addrs);
+		reconciled_stale_rules = 0;
+		reconciled_stale_routes = 0;
+		reconciled_stale_addrs = 0;
 	}
 }
 
@@ -3849,13 +3983,23 @@ static void sweep_stale_mirrored_addrs(void)
 static int purge_all_stale_ndp_state(void)
 {
 	struct foreign_slave_addr *f, *ftmp;
+	int temp_cmd_sock = -1;
 	int status = 0;
 
+	if (rtnl_cmd_socket < 0) {
+		temp_cmd_sock = relayd_open_rtnl_socket();
+		if (temp_cmd_sock >= 0)
+			rtnl_cmd_socket = temp_cmd_sock;
+	}
 	if (purge_stale_ndp_rules() < 0 ||
 			purge_stale_slave_routes() < 0 ||
 			pre_scan_slave_addrs() < 0)
 		status = -1;
 	sweep_stale_mirrored_addrs();
+	if (temp_cmd_sock >= 0) {
+		close(temp_cmd_sock);
+		rtnl_cmd_socket = -1;
+	}
 	list_for_each_entry_safe(f, ftmp, &foreign_slave_addrs, head) {
 		list_del(&f->head);
 		free(f);
@@ -3930,7 +4074,7 @@ int init_ndp_proxy(const struct relayd_config *relayd_config)
 		if (sscanf(config->static_ndp[i], "%45[^/]/%u:%15s", ipbuf, &prefix, iface) < 3
 				|| prefix > 128 || inet_pton(AF_INET6, ipbuf, &n->addr) != 1 ||
 				!(n->iface = relayd_get_interface_by_name(iface))) {
-			syslog(LOG_ERR, "Invalid static NDP-prefix %s", config->static_ndp[i]);
+			rdx_err("Invalid static NDP-prefix %s", config->static_ndp[i]);
 			free(n);
 			goto error;
 		}
@@ -3944,14 +4088,13 @@ int init_ndp_proxy(const struct relayd_config *relayd_config)
 	int sock = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK,
 			htons(ETH_P_ALL)); // ETH_P_ALL for ingress + egress
 	if (sock < 0) {
-		syslog(LOG_ERR, "Unable to open packet socket: %s",
-				strerror(errno));
+		rdx_err("Unable to open packet socket: %s", strerror(errno));
 		goto error;
 	}
 
 	if (setsockopt(sock, SOL_SOCKET, SO_ATTACH_FILTER,
 			&bpf_prog, sizeof(bpf_prog))) {
-		syslog(LOG_ERR, "Failed to set BPF: %s", strerror(errno));
+		rdx_err("Failed to set BPF: %s", strerror(errno));
 		close(sock);
 		goto error;
 	}
@@ -3975,13 +4118,13 @@ int init_ndp_proxy(const struct relayd_config *relayd_config)
 	// Open ICMPv6 socket
 	ping_socket = socket(AF_INET6, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_ICMPV6);
 	if (ping_socket < 0) {
-		syslog(LOG_ERR, "Unable to open ICMPv6 socket: %s", strerror(errno));
+		rdx_err("Unable to open ICMPv6 socket: %s", strerror(errno));
 		goto error;
 	}
 
 	uint32_t mark = NDP_SOCKET_MARK;
 	if (setsockopt(ping_socket, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) < 0) {
-		syslog(LOG_ERR, "Unable to mark NDP socket: %s", strerror(errno));
+		rdx_err("Unable to mark NDP socket: %s", strerror(errno));
 		goto error;
 	}
 
@@ -4008,7 +4151,7 @@ int init_ndp_proxy(const struct relayd_config *relayd_config)
 			NETLINK_ADD_MEMBERSHIP, &group, sizeof(group));
 
 	if ((rtnl_cmd_socket = relayd_open_rtnl_socket()) < 0) {
-		syslog(LOG_ERR, "Unable to open NDP command netlink socket: %s",
+		rdx_err("Unable to open NDP command netlink socket: %s",
 				strerror(errno));
 		goto error;
 	}
@@ -4070,6 +4213,9 @@ void deinit_ndp_proxy(void)
 	ndp_init_complete = false;
 	slave_rules_ready = false;
 	master_rules_ready = false;
+	reconciled_stale_rules = 0;
+	reconciled_stale_routes = 0;
+	reconciled_stale_addrs = 0;
 	while (!list_empty(&master_prefix_rules)) {
 		struct master_prefix_rule *mr = list_first_entry(&master_prefix_rules,
 				struct master_prefix_rule, head);
@@ -4228,9 +4374,11 @@ static void handle_solicit(void *addr, void *data, size_t len,
 			IN6_IS_ADDR_MULTICAST(&req->nd_ns_target))
 		return; // Invalid target
 
-	char ipbuf[INET6_ADDRSTRLEN];
-	inet_ntop(AF_INET6, &req->nd_ns_target, ipbuf, sizeof(ipbuf));
-	syslog(LOG_NOTICE, "Got a NS for %s", ipbuf);
+	char ipbuf[INET6_ADDRSTRLEN] = "";
+	if (rdx_log_enabled(RDX_SUBSYS_NDP6, RDX_LOG_TRACE)) {
+		inet_ntop(AF_INET6, &req->nd_ns_target, ipbuf, sizeof(ipbuf));
+		rdx_trace("Got a NS for %s", ipbuf);
+	}
 
 	uint8_t mac[6];
 	relayd_get_interface_mac(iface->ifname, mac);
@@ -4258,8 +4406,12 @@ static void handle_solicit(void *addr, void *data, size_t len,
 	if (n && (n->iface || !ndp_elapsed(now, n->timeout, 5))) {
 		if (ll->sll_pkttype == PACKET_OUTGOING)
 			return;
-		syslog(LOG_NOTICE, "%s is on %s", ipbuf,
-				(n->iface) ? n->iface->ifname : "<pending>");
+		if (rdx_log_enabled(RDX_SUBSYS_NDP6, RDX_LOG_TRACE)) {
+			if (!ipbuf[0])
+				inet_ntop(AF_INET6, &req->nd_ns_target, ipbuf, sizeof(ipbuf));
+			rdx_trace("%s is on %s", ipbuf,
+					(n->iface) ? n->iface->ifname : "<pending>");
+		}
 		if (!n->iface || n->iface == iface)
 			return;
 
@@ -4374,10 +4526,16 @@ void relayd_setup_route(const struct in6_addr *addr, int prefixlen,
 static void setup_route(struct in6_addr *addr, struct relayd_interface *iface,
 		bool add)
 {
-	char namebuf[INET6_ADDRSTRLEN];
-	inet_ntop(AF_INET6, addr, namebuf, sizeof(namebuf));
-	syslog(LOG_NOTICE, "%s about %s on %s", (add) ? "Learned" : "Forgot",
-			namebuf, (iface) ? iface->ifname : "<pending>");
+	enum rdx_log_level lvl = iface ? RDX_LOG_DEBUG : RDX_LOG_TRACE;
+
+	if (rdx_log_enabled(RDX_SUBSYS_NDP6, lvl)) {
+		char namebuf[INET6_ADDRSTRLEN];
+
+		inet_ntop(AF_INET6, addr, namebuf, sizeof(namebuf));
+		rdx_log_emit(RDX_SUBSYS_NDP6, lvl, "%s about %s on %s",
+				(add) ? "Learned" : "Forgot", namebuf,
+				(iface) ? iface->ifname : "<pending>");
+	}
 
 	if (!iface || !config->enable_route_learning)
 		return;
@@ -4494,7 +4652,7 @@ static void handle_rtnetlink(_unused void *addr, void *data, size_t len,
 				if (code > 0 && code != ESRCH && code != ENOENT &&
 						code != ENODEV && code != EEXIST &&
 						code != EADDRNOTAVAIL) {
-					relaydx_log_ratelimited(LOG_WARNING, "ndp-netlink",
+					rdx_warn_rl("ndp-netlink",
 							"IPv6 NDP netlink operation failed: %s",
 							strerror(code));
 				}
@@ -4623,8 +4781,7 @@ static void handle_rtnetlink(_unused void *addr, void *data, size_t len,
 
 			mark_slave_addr_dad_failed(iface->ifindex, own_addr);
 			inet_ntop(AF_INET6, own_addr, dupbuf, sizeof(dupbuf));
-			syslog(LOG_WARNING,
-					"Duplicate IPv6 address %s detected on downstream %s",
+			rdx_warn("Duplicate IPv6 address %s detected on downstream %s",
 					dupbuf, iface->ifname);
 		}
 

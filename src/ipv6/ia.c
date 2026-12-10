@@ -12,6 +12,7 @@
  *
  */
 
+#define RDX_LOG_SUBSYS RDX_SUBSYS_IA6
 #include "relaydx.h"
 #include "dhcp.h"
 #include "md5.h"
@@ -67,7 +68,7 @@ int dhcpv6_init_ia(const struct relayd_config *relayd_config, int dhcpv6_socket)
 
 	reconf_event.socket = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 	if (reconf_event.socket < 0) {
-		syslog(LOG_ERR, "Failed to create timer: %s", strerror(errno));
+		rdx_err("Failed to create timer: %s", strerror(errno));
 		goto error;
 	}
 
@@ -109,19 +110,19 @@ int dhcpv6_init_ia(const struct relayd_config *relayd_config, int dhcpv6_socket)
 		unsigned long assigned;
 		if (!duidlen || duidlen % 2 || duidlen > 260 ||
 				!assign || !assign[0] || strchr(assign, ':')) {
-			syslog(LOG_ERR, "Invalid static lease %s", spec);
+			rdx_err("Invalid static lease %s", spec);
 			goto error;
 		}
 		for (size_t j = 0; j < duidlen; ++j) {
 			if (!isxdigit((unsigned char)duid[j])) {
-				syslog(LOG_ERR, "Invalid static DHCPv6 DUID");
+				rdx_err("Invalid static DHCPv6 DUID");
 				goto error;
 			}
 		}
 		errno = 0;
 		assigned = strtoul(assign, &endptr, 16);
 		if (errno || !assign[0] || *endptr || assigned > UINT32_MAX) {
-			syslog(LOG_ERR, "Invalid static DHCPv6 assignment");
+			rdx_err("Invalid static DHCPv6 assignment");
 			goto error;
 		}
 		duidlen /= 2;
@@ -590,8 +591,12 @@ static void reconf_timer(struct relayd_event *event)
 						(a->length == 128 && a->clid_len == 0)) {
 					if (a->clid_len > 0 && a->length <= 64) {
 						apply_lease(iface, a, false);
-						if (a->valid_until > 0)
+						if (a->valid_until > 0) {
+							rdx_info("Expired IA_PD lease (iaid=0x%x, /%u) on %s",
+									ntohl(a->iaid), (unsigned int)a->length,
+									iface->ifname);
 							expired_state = true;
+						}
 					}
 					list_del(&a->head);
 					free(a->hostname);
@@ -956,6 +961,41 @@ size_t dhcpv6_handle_ia(uint8_t *buf, size_t buflen, struct relayd_interface *if
 				}
 				a->accept_reconf = accept_reconf;
 				apply_lease(iface, a, true);
+				if (rdx_log_enabled(RDX_SUBSYS_IA6, RDX_LOG_INFO)) {
+					bool have_non_ula = false;
+
+					for (size_t i = 0; i < iface->pd_addr_len; ++i) {
+						if ((iface->pd_addr[i].addr.s6_addr[0] & 0xfe) != 0xfc)
+							have_non_ula = true;
+					}
+					for (size_t i = 0; i < iface->pd_addr_len; ++i) {
+						struct in6_addr leased;
+						char lbuf[INET6_ADDRSTRLEN];
+
+						if (iface->pd_addr[i].prefix > 64 ||
+								iface->pd_addr[i].preferred <= (uint32_t)now)
+							continue;
+						if ((iface->pd_addr[i].addr.s6_addr[0] & 0xfe) == 0xfc &&
+								a->length == 128 && have_non_ula &&
+								config->deprecate_ula_if_public_avail)
+							continue;
+						leased = iface->pd_addr[i].addr;
+						if (a->length == 128)
+							leased.s6_addr32[3] = htonl(a->assigned);
+						else
+							leased.s6_addr32[1] |= htonl(a->assigned);
+						if (inet_ntop(AF_INET6, &leased, lbuf, sizeof(lbuf))) {
+							if (a->length == 128)
+								rdx_info("Assigned IA_NA %s on %s (iaid=0x%x)",
+										lbuf, iface->ifname, ntohl(a->iaid));
+							else
+								rdx_info("Assigned IA_PD %s/%u on %s (iaid=0x%x)",
+										lbuf, (unsigned int)a->length,
+										iface->ifname, ntohl(a->iaid));
+						}
+						break;
+					}
+				}
 				update_state = true;
 			} else if (!assigned && a) { // Cleanup failed assignment
 				free(a->hostname);
@@ -971,17 +1011,26 @@ size_t dhcpv6_handle_ia(uint8_t *buf, size_t buflen, struct relayd_interface *if
 			} else if (hdr->msg_type == DHCPV6_MSG_RENEW ||
 					hdr->msg_type == DHCPV6_MSG_REBIND) {
 				ia_response_len = append_reply(buf, buflen, status, ia, a, iface, false);
-				if (a)
+				if (a) {
 					apply_lease(iface, a, true);
-				else if (ia_response_len == sizeof(struct dhcpv6_ia_hdr))
+					rdx_debug("Renewed %s lease on %s (iaid=0x%x)",
+							is_pd ? "IA_PD" : "IA_NA", iface->ifname,
+							ntohl(a->iaid));
+				} else if (ia_response_len == sizeof(struct dhcpv6_ia_hdr)) {
 					ia_response_len = 0;
+				}
 			} else if (hdr->msg_type == DHCPV6_MSG_RELEASE) {
 				a->valid_until = 0;
 				apply_lease(iface, a, false);
+				rdx_info("Released %s lease on %s (iaid=0x%x)",
+						is_pd ? "IA_PD" : "IA_NA", iface->ifname,
+						ntohl(a->iaid));
 				update_state = true;
 			} else if (hdr->msg_type == DHCPV6_MSG_DECLINE && a->length == 128) {
 				a->clid_len = 0;
 				a->valid_until = now + 3600; // Block address for 1h
+				rdx_warn("Declined IA_NA suffix 0x%x on %s; blocked for 1h",
+						a->assigned, iface->ifname);
 				update_state = true;
 			}
 		} else if (hdr->msg_type == DHCPV6_MSG_CONFIRM) {

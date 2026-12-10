@@ -30,6 +30,10 @@ used by the project integration environment. The Python RA and DHCPv6 helper
 clients (`ra-router.py`, `dhcp6-client.py`) live alongside the test scripts in
 `tests/` and are invoked relative to each script directory.
 
-`update-e2e.sh` is a non-privileged CTest. It builds a fake GitHub Release
+`log-e2e.sh` and `update-e2e.sh` are non-privileged CTests. `log-e2e.sh`
+validates `--log-level` CLI parsing (global levels, subsystem/group overrides,
+`-v` combinations, and exit-status-1 error diagnostics) and `stderr` vs
+`JOURNAL_STREAM` output formatting. `update-e2e.sh` builds a fake GitHub Release
 layout, runs `scripts/update.sh` into a DESTDIR, verifies SHA256 and version
-metadata, then checks that the same version is skipped.
+metadata, checks that the same version is skipped, and exercises
+`scripts/release-gate.sh`.

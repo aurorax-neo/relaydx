@@ -14,10 +14,10 @@
 
 #include <sys/ioctl.h>
 
+#define RDX_LOG_SUBSYS RDX_SUBSYS_CORE
 #include "relaydx.h"
 
 LIST_HEAD(interfaces);
-int debug;
 
 static int ioctl_sock = -1;
 static int rtnl_socket = -1;
@@ -35,42 +35,6 @@ static void relayd_event_cb(struct uloop_fd *fd, unsigned int events)
 		event->handle_event(event);
 	else if (event->handle_dgram)
 		relayd_receive_packets(event);
-}
-
-void relaydx_log_ratelimited(int priority, const char *key, const char *format,
-		...)
-{
-	static struct {
-		const char *key;
-		time_t last;
-		unsigned int suppressed;
-	} entries[16];
-	struct timespec now;
-	unsigned int slot = 0;
-	va_list args;
-
-	clock_gettime(CLOCK_MONOTONIC, &now);
-	for (slot = 0; slot < ARRAY_SIZE(entries); ++slot) {
-		if (!entries[slot].key || !strcmp(entries[slot].key, key))
-			break;
-	}
-	if (slot == ARRAY_SIZE(entries))
-		slot = 0;
-	if (!entries[slot].key)
-		entries[slot].key = key;
-	if (entries[slot].last && now.tv_sec - entries[slot].last < 5) {
-		entries[slot].suppressed++;
-		return;
-	}
-	if (entries[slot].suppressed) {
-		syslog(LOG_WARNING, "%s: suppressed %u repeated messages", key,
-				entries[slot].suppressed);
-		entries[slot].suppressed = 0;
-	}
-	entries[slot].last = now.tv_sec;
-	va_start(args, format);
-	vsyslog(priority, format, args);
-	va_end(args);
 }
 
 int relaydx_notify(const char *message)
@@ -173,8 +137,7 @@ int relayd_open_interface(struct relayd_interface *iface, const char *ifname,
 	return 0;
 
 error:
-	syslog(LOG_ERR, "Unable to open interface %s: %s", ifname,
-			strerror(errno));
+	rdx_err("Unable to open interface %s: %s", ifname, strerror(errno));
 	return -1;
 }
 
@@ -283,8 +246,8 @@ ssize_t relayd_forward_packet(int socket_fd, struct sockaddr_in6 *dest,
 
 	sent = sendmsg(socket_fd, &msg, MSG_DONTWAIT);
 	if (sent < 0)
-		relaydx_log_ratelimited(LOG_WARNING, "relay-send",
-				"Failed to relay on %s: %s", iface->ifname, strerror(errno));
+		rdx_warn_rl("relay-send", "Failed to relay on %s: %s",
+				iface->ifname, strerror(errno));
 	return sent;
 }
 
