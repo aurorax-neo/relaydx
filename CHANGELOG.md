@@ -4,6 +4,18 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.2.5] - 2026-12-18
+
+### 🚀 Features
+- 增强 `--arp-subnet4` 支持上游 `-u` 无本机 IPv4 地址的“企业无线单 IP 模式”（如将 `-u` 设为 NetworkManager `ipv4.method disabled`，使无线网卡 MAC 在无线控制器侧仅携带下游路由器的唯一 DHCPv4 地址）：当 `-u` 无内核 IPv4 地址且启用 `--dhcp4` 时，自动从发往下游客户端的 DHCPv4 应答（`yiaddr` + Option 1 子网掩码 + Option 3 网关）学习当前活跃上游 CIDR 与默认路由，跨 `SIGHUP`/地址软重载自动保持，并在 `-u` 链路断开（切热点）时自动清空
+
+### 🐛 Bug Fixes
+- 彻底消除共享企业 Wi-Fi 下的 IPv4 ARP/GARP 广播风暴与交换机 ARP 防漂移限速误触发：
+  - 移除 `relayd_refresh_host()` 稳态主机刷新时向对端接口广播双帧免费 ARP（Gratuitous ARP Request + Reply）的旧逻辑，MAC 变更时仅静默更新本地 ARP 缓存
+  - 上游 `-u` 接口在 `RTM_GETNEIGH` 启动导入与实时 ARP 处理中不再学习无关同网段无线终端或第三方 GARP（`spa == tpa`），引入 16 槽轻量请求者缓存仅在下游真实应答时首包零丢包建表回送；`host_entry_timeout()` 仅在主机所属接口探测（不再跨接口喷射广播），`-u` 上的非网关临时对端空闲到期静默移除（零探测），网关与 `-d` 主机到期前优先发送二层单播探测，并将下游针对已知活跃目标的二层单播 `NUD_PROBE` 网关续期保持二层单播透传（稳态下 Wi-Fi 侧零广播 ARP）
+  - 移除无地址接口回退使用的 `DUMMY_IP`（`1.1.1.1`），修复下游设备 ARP 表中 Cloudflare DNS `1.1.1.1` 被污染劫持的问题；`-u` 探测优先复用已学习的下游客户端租约 IP，与交换机 DHCP Snooping 绑定表保持一致
+  - 指定 `-u` 时启用 DHCPv4 方向与客户端 MAC 隔离（`BOOTREQUEST` 仅允许 `-d -> -u`，`BOOTREPLY` 仅允许 `-u -> -d` 且校验 `chaddr` 属于下游客户端），忽略共享 Wi-Fi 上其他无线终端的广播 DHCP 应答与下游私接 DHCP 干扰，并将 `--bcast4` 非 DHCP IPv4 广播同步纳入 `--arp-subnet4` 源网段过滤
+
 ## [0.2.4] - 2026-12-10
 
 ### 💥 Breaking Changes

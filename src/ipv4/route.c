@@ -360,6 +360,10 @@ found_interface:
 	if (!memcmp(lladdr, "\x00\x00\x00\x00\x00\x00", ETH_ALEN))
 		return;
 
+	if (relayd_is_upstream_interface(rif) &&
+			!relayd_has_pending_route_gateway(ipaddr))
+		return;
+
 	rdx_debug("%s: Found ARP cache entry for host "IP_FMT" ("MAC_FMT")",
 		rif->ifname, IP_BUF(ipaddr), MAC_BUF(lladdr));
 	relayd_refresh_host(rif, lladdr, ipaddr);

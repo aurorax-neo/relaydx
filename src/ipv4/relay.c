@@ -67,6 +67,15 @@ static bool mac_is_valid_unicast(const uint8_t mac[ETH_ALEN])
 			memcmp(mac, "\x00\x00\x00\x00\x00\x00", ETH_ALEN) != 0;
 }
 
+#define RELAYD_DHCP_CLIENT_CACHE 16
+#define RELAYD_UPSTREAM_ARP_CACHE 16
+
+struct upstream_arp_requester {
+	int ifindex;
+	uint8_t ipaddr[4];
+	uint8_t lladdr[ETH_ALEN];
+};
+
 static LIST_HEAD(pending_routes);
 static size_t pending_route_count;
 
@@ -76,11 +85,131 @@ static int inet_sock;
 static int forward_bcast;
 static int forward_dhcp;
 static int parse_dhcp;
+static int upstream_ifindex;
 static bool arp_subnet4_enabled;
+static bool arp_subnet4_from_kernel;
 static struct relayd_ipv4_subnet arp_subnets[RELAYD_MAX_IPV4_SUBNETS];
 static size_t arp_subnet_count;
+static bool dhcp_learned_subnet_valid;
+static struct relayd_ipv4_subnet dhcp_learned_subnet;
+static bool dhcp_learned_client_ip_valid;
+static uint8_t dhcp_learned_client_ip[4];
+static bool dhcp_learned_router_valid;
+static uint8_t dhcp_learned_router[4];
+static uint8_t downstream_dhcp_macs[RELAYD_DHCP_CLIENT_CACHE][ETH_ALEN];
+static size_t downstream_dhcp_mac_count;
+static size_t downstream_dhcp_mac_next;
+static struct upstream_arp_requester upstream_requesters[RELAYD_UPSTREAM_ARP_CACHE];
+static size_t upstream_requester_count;
+static size_t upstream_requester_next;
 
-static bool ipv4_in_arp_subnet(const uint8_t ip[4])
+bool relayd_has_upstream_interface(void)
+{
+	return upstream_ifindex > 0;
+}
+
+bool relayd_is_upstream_interface(const struct relayd_interface *rif)
+{
+	return rif && upstream_ifindex > 0 && rif->ifindex == upstream_ifindex;
+}
+
+void relayd_ipv4_reset_dhcp_subnet(void)
+{
+	dhcp_learned_subnet_valid = false;
+	memset(&dhcp_learned_subnet, 0, sizeof(dhcp_learned_subnet));
+	dhcp_learned_client_ip_valid = false;
+	memset(dhcp_learned_client_ip, 0, sizeof(dhcp_learned_client_ip));
+	dhcp_learned_router_valid = false;
+	memset(dhcp_learned_router, 0, sizeof(dhcp_learned_router));
+	upstream_requester_count = 0;
+	upstream_requester_next = 0;
+}
+
+void relayd_ipv4_clear_dhcp_clients(void)
+{
+	downstream_dhcp_mac_count = 0;
+	downstream_dhcp_mac_next = 0;
+}
+
+void relayd_note_dhcp_router(struct relayd_interface *rif,
+		const uint8_t router[4])
+{
+	if (!relayd_is_upstream_interface(rif) || !router ||
+			!ipv4_is_valid_host(router))
+		return;
+	memcpy(dhcp_learned_router, router, 4);
+	dhcp_learned_router_valid = true;
+}
+
+static void note_upstream_arp_requester(struct relayd_interface *rif,
+		const uint8_t ipaddr[4], const uint8_t lladdr[ETH_ALEN])
+{
+	struct upstream_arp_requester *entry;
+
+	if (!rif || !ipv4_is_valid_host(ipaddr) ||
+			!mac_is_valid_unicast(lladdr) ||
+			!relayd_ipv4_in_arp_subnet(ipaddr))
+		return;
+
+	for (size_t i = 0; i < upstream_requester_count; ++i) {
+		if (!memcmp(upstream_requesters[i].ipaddr, ipaddr, 4)) {
+			upstream_requesters[i].ifindex = rif->ifindex;
+			memcpy(upstream_requesters[i].lladdr, lladdr, ETH_ALEN);
+			return;
+		}
+	}
+
+	entry = &upstream_requesters[upstream_requester_next];
+	entry->ifindex = rif->ifindex;
+	memcpy(entry->ipaddr, ipaddr, 4);
+	memcpy(entry->lladdr, lladdr, ETH_ALEN);
+	upstream_requester_next =
+			(upstream_requester_next + 1) % RELAYD_UPSTREAM_ARP_CACHE;
+	if (upstream_requester_count < RELAYD_UPSTREAM_ARP_CACHE)
+		upstream_requester_count++;
+}
+
+void relayd_note_downstream_dhcp_client(const uint8_t mac[ETH_ALEN])
+{
+	if (!mac || !mac_is_valid_unicast(mac))
+		return;
+	for (size_t i = 0; i < downstream_dhcp_mac_count; ++i) {
+		if (!memcmp(downstream_dhcp_macs[i], mac, ETH_ALEN))
+			return;
+	}
+	memcpy(downstream_dhcp_macs[downstream_dhcp_mac_next], mac, ETH_ALEN);
+	downstream_dhcp_mac_next =
+			(downstream_dhcp_mac_next + 1) % RELAYD_DHCP_CLIENT_CACHE;
+	if (downstream_dhcp_mac_count < RELAYD_DHCP_CLIENT_CACHE)
+		downstream_dhcp_mac_count++;
+}
+
+bool relayd_is_downstream_dhcp_client(const uint8_t mac[ETH_ALEN])
+{
+	struct relayd_interface *rif;
+
+	if (!mac || !mac_is_valid_unicast(mac))
+		return false;
+	for (size_t i = 0; i < downstream_dhcp_mac_count; ++i) {
+		if (!memcmp(downstream_dhcp_macs[i], mac, ETH_ALEN))
+			return true;
+	}
+	list_for_each_entry(rif, &interfaces, list) {
+		struct relayd_host *host;
+
+		if (relayd_is_upstream_interface(rif))
+			continue;
+		if (!memcmp(rif->sll.sll_addr, mac, ETH_ALEN))
+			return true;
+		list_for_each_entry(host, &rif->hosts, list) {
+			if (!memcmp(host->lladdr, mac, ETH_ALEN))
+				return true;
+		}
+	}
+	return false;
+}
+
+bool relayd_ipv4_in_arp_subnet(const uint8_t ip[4])
 {
 	uint32_t ip_be, addr;
 
@@ -113,6 +242,7 @@ struct relayd_pending_route {
 	struct relayd_route rt;
 	struct uloop_timeout timeout;
 	uint8_t gateway[4];
+	int only_ifindex;
 };
 
 static struct relayd_host *find_host_by_ipaddr(struct relayd_interface *rif, const uint8_t *ipaddr)
@@ -224,32 +354,190 @@ static void fill_arp_packet(struct arp_packet *pkt, struct relayd_interface *rif
 	pkt->arp.arp_pln = 4;
 }
 
-static void send_arp_request(struct relayd_interface *rif, const uint8_t *ipaddr)
+static void select_arp_probe_spa(struct relayd_interface *rif,
+		uint8_t out_spa[4])
+{
+	struct relayd_interface *other;
+
+	memset(out_spa, 0, 4);
+	if (relayd_is_upstream_interface(rif)) {
+		/*
+		 * Prefer a learned downstream host IP on the upstream (-u) interface so
+		 * addressless single-IP Wi-Fi setups (and dual-IP setups) never emit
+		 * bogus 1.1.1.1 or alternate a second sender IP during gateway probes.
+		 */
+		list_for_each_entry(other, &interfaces, list) {
+			struct relayd_host *host;
+
+			if (other == rif)
+				continue;
+			list_for_each_entry(host, &other->hosts, list) {
+				if (ipv4_is_valid_host(host->ipaddr) &&
+						relayd_ipv4_in_arp_subnet(host->ipaddr)) {
+					memcpy(out_spa, host->ipaddr, 4);
+					return;
+				}
+			}
+		}
+		if (ipv4_is_valid_host(rif->src_ip) &&
+				relayd_ipv4_in_arp_subnet(rif->src_ip)) {
+			memcpy(out_spa, rif->src_ip, 4);
+			return;
+		}
+		if (dhcp_learned_client_ip_valid &&
+				ipv4_is_valid_host(dhcp_learned_client_ip) &&
+				relayd_ipv4_in_arp_subnet(dhcp_learned_client_ip))
+			memcpy(out_spa, dhcp_learned_client_ip, 4);
+		return;
+	}
+
+	if (ipv4_is_valid_host(rif->src_ip) &&
+			relayd_ipv4_in_arp_subnet(rif->src_ip)) {
+		memcpy(out_spa, rif->src_ip, 4);
+		return;
+	}
+	if (local_route_table && ipv4_is_valid_host(local_addr)) {
+		memcpy(out_spa, local_addr, 4);
+		return;
+	}
+	list_for_each_entry(other, &interfaces, list) {
+		struct relayd_host *host;
+
+		if (other == rif)
+			continue;
+		list_for_each_entry(host, &other->hosts, list) {
+			if (!list_empty(&host->routes) &&
+					ipv4_is_valid_host(host->ipaddr) &&
+					relayd_ipv4_in_arp_subnet(host->ipaddr)) {
+				memcpy(out_spa, host->ipaddr, 4);
+				return;
+			}
+		}
+	}
+}
+
+static void send_arp_request_to(struct relayd_interface *rif,
+		const uint8_t *ipaddr, const uint8_t *dhost)
 {
 	struct arp_packet pkt;
+	uint8_t spa[4];
+	bool unicast = dhost && mac_is_valid_unicast(dhost);
 
-	fill_arp_packet(&pkt, rif, rif->src_ip, ipaddr);
+	select_arp_probe_spa(rif, spa);
+	fill_arp_packet(&pkt, rif, spa, ipaddr);
 
 	pkt.arp.arp_op = htons(ARPOP_REQUEST);
-	memcpy(pkt.arp.arp_spa, rif->src_ip, sizeof(pkt.arp.arp_spa));
 	memset(pkt.arp.arp_tha, 0, ETH_ALEN);
-	memset(pkt.eth.ether_dhost, 0xff, ETH_ALEN);
+	if (unicast)
+		memcpy(pkt.eth.ether_dhost, dhost, ETH_ALEN);
+	else
+		memset(pkt.eth.ether_dhost, 0xff, ETH_ALEN);
 
-	rdx_trace("%s: sending ARP who-has "IP_FMT", tell "IP_FMT" ("MAC_FMT")",
-		rif->ifname, IP_BUF(pkt.arp.arp_tpa),
+	rdx_trace("%s: sending %s ARP who-has "IP_FMT", tell "IP_FMT" ("MAC_FMT")",
+		rif->ifname, unicast ? "unicast" : "broadcast",
+		IP_BUF(pkt.arp.arp_tpa),
 		IP_BUF(pkt.arp.arp_spa), MAC_BUF(pkt.eth.ether_shost));
 
 	sendto(rif->fd.fd, &pkt, sizeof(pkt), 0,
 		(struct sockaddr *) &rif->sll, sizeof(rif->sll));
 }
 
-void relayd_add_pending_route(const uint8_t *gateway, const uint8_t *dest, uint8_t mask, int timeout)
+static void send_arp_request(struct relayd_interface *rif, const uint8_t *ipaddr)
+{
+	send_arp_request_to(rif, ipaddr, NULL);
+}
+
+bool relayd_has_pending_route_gateway(const uint8_t gateway[4])
+{
+	struct relayd_pending_route *rt;
+
+	if (!gateway)
+		return false;
+	list_for_each_entry(rt, &pending_routes, rt.list) {
+		if (!memcmp(rt->gateway, gateway, 4))
+			return true;
+	}
+	return false;
+}
+
+void relayd_learn_arp_subnet_from_dhcp(struct relayd_interface *rif,
+		const uint8_t yiaddr[4], const uint8_t netmask[4])
+{
+	uint32_t yi_be, mask_be, addr, mask, inv, net;
+	uint8_t plen = 32;
+	uint8_t net_bytes[4];
+	struct relayd_interface *it;
+
+	if (relayd_is_upstream_interface(rif) && yiaddr &&
+			ipv4_is_valid_host(yiaddr)) {
+		memcpy(dhcp_learned_client_ip, yiaddr, 4);
+		dhcp_learned_client_ip_valid = true;
+	}
+
+	if (!arp_subnet4_enabled || arp_subnet4_from_kernel ||
+			!relayd_is_upstream_interface(rif) ||
+			!yiaddr || !netmask || !ipv4_is_valid_host(yiaddr))
+		return;
+
+	memcpy(&yi_be, yiaddr, 4);
+	memcpy(&mask_be, netmask, 4);
+	addr = ntohl(yi_be);
+	mask = ntohl(mask_be);
+	if (mask == 0)
+		return;
+	inv = ~mask;
+	if ((inv & (inv + 1U)) != 0)
+		return;
+	for (uint32_t tmp = inv; tmp != 0; tmp >>= 1)
+		plen--;
+	if (plen < 8)
+		return;
+
+	net = addr & mask;
+	if (arp_subnet_count == 1 &&
+			arp_subnets[0].net == net &&
+			arp_subnets[0].mask == mask &&
+			arp_subnets[0].prefixlen == plen)
+		return;
+
+	arp_subnets[0].net = net;
+	arp_subnets[0].mask = mask;
+	arp_subnets[0].prefixlen = plen;
+	arp_subnet_count = 1;
+	dhcp_learned_subnet = arp_subnets[0];
+	dhcp_learned_subnet_valid = true;
+
+	yi_be = htonl(net);
+	memcpy(net_bytes, &yi_be, 4);
+	rdx_info("arp-subnet4 (%s): learned active subnet "IP_FMT"/%u from DHCPv4",
+			rif->ifname, IP_BUF(net_bytes), (unsigned int)plen);
+
+	if (dhcp_learned_router_valid &&
+			!relayd_ipv4_in_arp_subnet(dhcp_learned_router)) {
+		dhcp_learned_router_valid = false;
+		memset(dhcp_learned_router, 0, sizeof(dhcp_learned_router));
+	}
+
+	list_for_each_entry(it, &interfaces, list) {
+		struct relayd_host *host, *tmp;
+
+		list_for_each_entry_safe(host, tmp, &it->hosts, list) {
+			if (!relayd_ipv4_in_arp_subnet(host->ipaddr))
+				del_host(host);
+		}
+	}
+}
+
+void relayd_add_pending_route_on(struct relayd_interface *only_rif,
+		const uint8_t *gateway, const uint8_t *dest, uint8_t mask, int timeout)
 {
 	struct relayd_pending_route *rt;
 	struct relayd_interface *rif;
 	struct relayd_host *host;
+	int only_ifindex = (only_rif && only_rif->ifindex > 0) ?
+			only_rif->ifindex : 0;
 
-	host = find_host_by_ipaddr(NULL, gateway);
+	host = find_host_by_ipaddr(only_rif, gateway);
 	if (host) {
 		relayd_add_host_route(host, dest, mask);
 		return;
@@ -270,6 +558,7 @@ void relayd_add_pending_route(const uint8_t *gateway, const uint8_t *dest, uint8
 	memcpy(rt->gateway, gateway, sizeof(rt->gateway));
 	memcpy(rt->rt.dest, dest, sizeof(rt->rt.dest));
 	rt->rt.mask = mask;
+	rt->only_ifindex = only_ifindex;
 	list_add(&rt->rt.list, &pending_routes);
 	pending_route_count++;
 	if (timeout <= 0)
@@ -277,9 +566,18 @@ void relayd_add_pending_route(const uint8_t *gateway, const uint8_t *dest, uint8
 
 	rt->timeout.cb = timeout_host_route;
 	uloop_timeout_set(&rt->timeout, timeout);
+	if (!relayd_ipv4_in_arp_subnet(gateway))
+		return;
 	list_for_each_entry(rif, &interfaces, list) {
+		if (only_ifindex > 0 && rif->ifindex != only_ifindex)
+			continue;
 		send_arp_request(rif, gateway);
 	}
+}
+
+void relayd_add_pending_route(const uint8_t *gateway, const uint8_t *dest, uint8_t mask, int timeout)
+{
+	relayd_add_pending_route_on(NULL, gateway, dest, mask, timeout);
 }
 
 static void send_arp_reply(struct relayd_interface *rif, const uint8_t spa[4],
@@ -328,19 +626,23 @@ static void send_arp_reply(struct relayd_interface *rif, const uint8_t spa[4],
 static void host_entry_timeout(struct uloop_timeout *timeout)
 {
 	struct relayd_host *host = container_of(timeout, struct relayd_host, timeout);
-	struct relayd_interface *rif;
+	bool should_probe = host->rif->managed &&
+			(!relayd_is_upstream_interface(host->rif) ||
+			 !list_empty(&host->routes));
 
 	/*
-	 * When a host is behind a managed interface, we must not expire its host
-	 * entry prematurely, as this will cause routes to the node to expire,
-	 * leading to loss of connectivity from the other side.
-	 * When the timeout is reached, try pinging the host a few times before
-	 * giving up on it.
+	 * Probe only on host->rif (never spraying broadcast ARPs across other
+	 * interfaces). Non-gateway peers on the upstream (-u) interface expire
+	 * quietly without polling the shared WAN/Wi-Fi network. Use L2 unicast
+	 * probes to the known MAC first (matching Linux NUD_PROBE) before falling
+	 * back to L2 broadcast.
 	 */
-	if (host->rif->managed && host->cleanup_pending < host_ping_tries) {
-		list_for_each_entry(rif, &interfaces, list) {
-			send_arp_request(rif, host->ipaddr);
-		}
+	if (should_probe && host->cleanup_pending < host_ping_tries) {
+		int unicast_tries = (host_ping_tries > 1) ? (host_ping_tries / 2) : 0;
+		const uint8_t *dhost = (host->cleanup_pending < unicast_tries) ?
+				host->lladdr : NULL;
+
+		send_arp_request_to(host->rif, host->ipaddr, dhost);
 		host->cleanup_pending++;
 		uloop_timeout_set(&host->timeout, 1000);
 		return;
@@ -378,6 +680,8 @@ static struct relayd_host *add_host(struct relayd_interface *rif, const uint8_t 
 	list_for_each_entry_safe(route, rtmp, &pending_routes, rt.list) {
 		if (memcmp(route->gateway, ipaddr, 4) != 0)
 			continue;
+		if (route->only_ifindex > 0 && route->only_ifindex != rif->ifindex)
+			continue;
 
 		relayd_add_host_route(host, route->rt.dest, route->rt.mask);
 		if (!route->timeout.pending)
@@ -392,37 +696,24 @@ static struct relayd_host *add_host(struct relayd_interface *rif, const uint8_t 
 	return host;
 }
 
-static void send_gratuitous_arp(struct relayd_interface *rif, const uint8_t *spa)
-{
-	struct relayd_interface *to_rif;
-
-	list_for_each_entry(to_rif, &interfaces, list) {
-		if (rif == to_rif)
-			continue;
-
-		send_arp_reply(to_rif, spa, NULL, spa);
-	}
-}
-
-
 struct relayd_host *relayd_refresh_host(struct relayd_interface *rif, const uint8_t *lladdr, const uint8_t *ipaddr)
 {
 	struct relayd_host *host;
 
 	if (!ipv4_is_valid_host(ipaddr) || !mac_is_valid_unicast(lladdr) ||
-			!ipv4_in_arp_subnet(ipaddr))
+			!relayd_ipv4_in_arp_subnet(ipaddr))
 		return NULL;
 
 	host = find_host_by_ipaddr(rif, ipaddr);
 	if (!host) {
 		host = find_host_by_ipaddr(NULL, ipaddr);
 
-		/* 
+		/*
 		 * When we suddenly see the host appearing on a different interface,
 		 * reduce the timeout to make the old entry expire faster, in case the
 		 * host has moved.
 		 * If the old entry is behind a managed interface, it will be pinged
-		 * before we expire it
+		 * before we expire it.
 		 */
 		if (host && !host->cleanup_pending) {
 			uloop_timeout_set(&host->timeout, 1);
@@ -431,31 +722,71 @@ struct relayd_host *relayd_refresh_host(struct relayd_interface *rif, const uint
 
 		host = add_host(rif, lladdr, ipaddr);
 	} else {
-		host->cleanup_pending = false;
+		if (memcmp(host->lladdr, lladdr, ETH_ALEN) != 0) {
+			memcpy(host->lladdr, lladdr, ETH_ALEN);
+			add_arp(host);
+		}
+		host->cleanup_pending = 0;
 		uloop_timeout_set(&host->timeout, host_timeout * 1000);
-		send_gratuitous_arp(rif, ipaddr);
 	}
 
 	return host;
 }
 
-static void relay_arp_request(struct relayd_interface *from_rif, struct arp_packet *pkt)
+static struct relayd_host *promote_upstream_arp_requester(const uint8_t ipaddr[4])
+{
+	if (!ipaddr)
+		return NULL;
+	for (size_t i = 0; i < upstream_requester_count; ++i) {
+		struct relayd_interface *up_rif;
+
+		if (memcmp(upstream_requesters[i].ipaddr, ipaddr, 4) != 0)
+			continue;
+		list_for_each_entry(up_rif, &interfaces, list) {
+			if (up_rif->ifindex == upstream_requesters[i].ifindex &&
+					relayd_is_upstream_interface(up_rif)) {
+				return relayd_refresh_host(up_rif,
+						upstream_requesters[i].lladdr,
+						upstream_requesters[i].ipaddr);
+			}
+		}
+	}
+	return NULL;
+}
+
+static void relay_arp_request(struct relayd_interface *from_rif,
+		struct arp_packet *pkt, struct relayd_interface *only_to_rif)
 {
 	struct relayd_interface *rif;
 	struct arp_packet reqpkt;
+	bool incoming_unicast = (pkt->eth.ether_dhost[0] & 0x01) == 0;
 
 	memcpy(&reqpkt, pkt, sizeof(reqpkt));
 	list_for_each_entry(rif, &interfaces, list) {
+		struct relayd_host *target;
+		const uint8_t *dhost = NULL;
+
 		if (rif == from_rif)
 			continue;
+		if (only_to_rif && rif != only_to_rif)
+			continue;
+
+		target = find_host_by_ipaddr(rif, pkt->arp.arp_tpa);
+		if (incoming_unicast && target && !target->cleanup_pending &&
+				mac_is_valid_unicast(target->lladdr))
+			dhost = target->lladdr;
 
 		memcpy(reqpkt.eth.ether_shost, rif->sll.sll_addr, ETH_ALEN);
-		memset(reqpkt.eth.ether_dhost, 0xff, ETH_ALEN);
+		if (dhost)
+			memcpy(reqpkt.eth.ether_dhost, dhost, ETH_ALEN);
+		else
+			memset(reqpkt.eth.ether_dhost, 0xff, ETH_ALEN);
 		memcpy(reqpkt.arp.arp_sha, rif->sll.sll_addr, ETH_ALEN);
 		memset(reqpkt.arp.arp_tha, 0, ETH_ALEN);
 
-		rdx_trace("%s: relaying ARP who-has "IP_FMT", tell "IP_FMT" ("MAC_FMT")",
-			rif->ifname, IP_BUF(reqpkt.arp.arp_tpa),
+		rdx_trace("%s: relaying %s ARP who-has "IP_FMT", tell "IP_FMT" ("MAC_FMT")",
+			rif->ifname, dhost ? "unicast" : "broadcast",
+			IP_BUF(reqpkt.arp.arp_tpa),
 			IP_BUF(reqpkt.arp.arp_spa), MAC_BUF(reqpkt.eth.ether_shost));
 
 		sendto(rif->fd.fd, &reqpkt, sizeof(reqpkt), 0,
@@ -466,6 +797,9 @@ static void relay_arp_request(struct relayd_interface *from_rif, struct arp_pack
 static void recv_arp_request(struct relayd_interface *rif, struct arp_packet *pkt)
 {
 	struct relayd_host *host;
+	struct relayd_host *tpa_host;
+	bool from_upstream = relayd_is_upstream_interface(rif);
+	bool spa_valid = ipv4_is_valid_host(pkt->arp.arp_spa);
 
 	rdx_trace("%s: ARP who-has "IP_FMT", tell "IP_FMT" ("MAC_FMT")",
 		rif->ifname,
@@ -474,45 +808,69 @@ static void recv_arp_request(struct relayd_interface *rif, struct arp_packet *pk
 		MAC_BUF(pkt->eth.ether_shost));
 
 	if (!memcmp(pkt->eth.ether_shost, rif->sll.sll_addr, ETH_ALEN) ||
+			!memcmp(pkt->arp.arp_sha, rif->sll.sll_addr, ETH_ALEN) ||
 			!ipv4_is_valid_host(pkt->arp.arp_tpa))
 		return;
 
-	if (ipv4_is_valid_host(pkt->arp.arp_spa)) {
-		host = find_host_by_ipaddr(NULL, pkt->arp.arp_spa);
-		if (!host || host->rif != rif)
-			relayd_refresh_host(rif, pkt->eth.ether_shost, pkt->arp.arp_spa);
-	}
+	if (ipv4_is_valid_host(rif->src_ip) &&
+			!memcmp(pkt->arp.arp_tpa, rif->src_ip, sizeof(rif->src_ip)))
+		return;
 
-	if (local_route_table && !memcmp(pkt->arp.arp_tpa, local_addr, sizeof(local_addr))) {
-		if (ipv4_is_valid_host(pkt->arp.arp_spa))
+	if (local_route_table &&
+			!memcmp(pkt->arp.arp_tpa, local_addr, sizeof(local_addr))) {
+		if (spa_valid) {
+			relayd_refresh_host(rif, pkt->arp.arp_sha, pkt->arp.arp_spa);
 			send_arp_reply(rif, local_addr, pkt->arp.arp_sha, pkt->arp.arp_spa);
-		else if (!memcmp(pkt->arp.arp_spa, "\x00\x00\x00\x00", 4))
+		} else if (!memcmp(pkt->arp.arp_spa, "\x00\x00\x00\x00", 4)) {
 			send_arp_reply(rif, local_addr, NULL, local_addr);
+		}
 		return;
 	}
 
-	if (!ipv4_is_valid_host(pkt->arp.arp_spa) ||
-			!ipv4_in_arp_subnet(pkt->arp.arp_spa) ||
-			!ipv4_in_arp_subnet(pkt->arp.arp_tpa))
+	tpa_host = find_host_by_ipaddr(NULL, pkt->arp.arp_tpa);
+
+	if (from_upstream) {
+		bool tpa_is_downstream = tpa_host && tpa_host->rif != rif;
+
+		if (spa_valid) {
+			host = find_host_by_ipaddr(NULL, pkt->arp.arp_spa);
+			if (tpa_is_downstream ||
+					(host && host->rif != rif) ||
+					(host && host->rif == rif && !list_empty(&host->routes)) ||
+					relayd_has_pending_route_gateway(pkt->arp.arp_spa)) {
+				relayd_refresh_host(rif, pkt->arp.arp_sha, pkt->arp.arp_spa);
+			} else if (!tpa_host &&
+					memcmp(pkt->arp.arp_spa, pkt->arp.arp_tpa, 4) != 0) {
+				note_upstream_arp_requester(rif,
+						pkt->arp.arp_spa, pkt->arp.arp_sha);
+			}
+		}
+
+		if (tpa_host && tpa_host->rif == rif)
+			return;
+		if (spa_valid && !memcmp(pkt->arp.arp_spa, pkt->arp.arp_tpa, 4) &&
+				!tpa_is_downstream)
+			return;
+	} else if (spa_valid) {
+		relayd_refresh_host(rif, pkt->arp.arp_sha, pkt->arp.arp_spa);
+	}
+
+	if (!spa_valid ||
+			!relayd_ipv4_in_arp_subnet(pkt->arp.arp_spa) ||
+			!relayd_ipv4_in_arp_subnet(pkt->arp.arp_tpa))
 		return;
 
-	host = find_host_by_ipaddr(NULL, pkt->arp.arp_tpa);
-
-	/*
-	 * If a host is being pinged because of a timeout, do not use the cached
-	 * entry here. That way we can avoid giving out stale data in case the node
-	 * has moved. We shouldn't relay requests here either, as we might miss our
-	 * chance to create a host route.
-	 */
-	if (host && host->cleanup_pending)
+	if (tpa_host && tpa_host->cleanup_pending)
 		return;
 
-	relay_arp_request(rif, pkt);
+	relay_arp_request(rif, pkt,
+			(tpa_host && tpa_host->rif != rif) ? tpa_host->rif : NULL);
 }
 
 static void recv_arp_reply(struct relayd_interface *rif, struct arp_packet *pkt)
 {
-	struct relayd_host *host;
+	struct relayd_host *tpa_host;
+	bool from_upstream = relayd_is_upstream_interface(rif);
 
 	rdx_trace("%s: received ARP reply for "IP_FMT" from "MAC_FMT", deliver to "IP_FMT,
 		rif->ifname,
@@ -520,26 +878,40 @@ static void recv_arp_reply(struct relayd_interface *rif, struct arp_packet *pkt)
 		MAC_BUF(pkt->eth.ether_shost),
 		IP_BUF(pkt->arp.arp_tpa));
 
-	if (!memcmp(pkt->eth.ether_shost, rif->sll.sll_addr, ETH_ALEN))
+	if (!memcmp(pkt->eth.ether_shost, rif->sll.sll_addr, ETH_ALEN) ||
+			!memcmp(pkt->arp.arp_sha, rif->sll.sll_addr, ETH_ALEN))
 		return;
 
-	if (memcmp(pkt->arp.arp_sha, rif->sll.sll_addr, ETH_ALEN) != 0)
+	tpa_host = find_host_by_ipaddr(NULL, pkt->arp.arp_tpa);
+
+	if (!from_upstream) {
 		relayd_refresh_host(rif, pkt->arp.arp_sha, pkt->arp.arp_spa);
+		if (!tpa_host)
+			tpa_host = promote_upstream_arp_requester(pkt->arp.arp_tpa);
+	} else {
+		struct relayd_host *spa_host =
+				find_host_by_ipaddr(NULL, pkt->arp.arp_spa);
+		bool for_downstream = (tpa_host && tpa_host->rif != rif) ||
+				(local_route_table &&
+				 !memcmp(pkt->arp.arp_tpa, local_addr, sizeof(local_addr)));
+
+		if (for_downstream || spa_host ||
+				relayd_has_pending_route_gateway(pkt->arp.arp_spa)) {
+			relayd_refresh_host(rif, pkt->arp.arp_sha, pkt->arp.arp_spa);
+		}
+	}
 
 	if (!ipv4_is_valid_host(pkt->arp.arp_spa) ||
 			!ipv4_is_valid_host(pkt->arp.arp_tpa) ||
-			!ipv4_in_arp_subnet(pkt->arp.arp_spa) ||
-			!ipv4_in_arp_subnet(pkt->arp.arp_tpa))
+			!relayd_ipv4_in_arp_subnet(pkt->arp.arp_spa) ||
+			!relayd_ipv4_in_arp_subnet(pkt->arp.arp_tpa))
 		return;
 
-	host = find_host_by_ipaddr(NULL, pkt->arp.arp_tpa);
-	if (!host)
+	if (!tpa_host || tpa_host->rif == rif)
 		return;
 
-	if (host->rif == rif)
-		return;
-
-	send_arp_reply(host->rif, pkt->arp.arp_spa, host->lladdr, host->ipaddr);
+	send_arp_reply(tpa_host->rif, pkt->arp.arp_spa,
+			tpa_host->lladdr, tpa_host->ipaddr);
 }
 
 static void recv_packet(struct uloop_fd *fd, unsigned int events)
@@ -588,7 +960,8 @@ static void recv_packet(struct uloop_fd *fd, unsigned int events)
 	} while (1);
 }
 
-void relayd_forward_bcast_packet(struct relayd_interface *from_rif, void *packet, int len)
+void relayd_forward_bcast_packet_filtered(struct relayd_interface *from_rif,
+		void *packet, int len, bool to_upstream_only)
 {
 	struct relayd_interface *rif;
 	struct ether_header *eth = packet;
@@ -596,11 +969,18 @@ void relayd_forward_bcast_packet(struct relayd_interface *from_rif, void *packet
 	list_for_each_entry(rif, &interfaces, list) {
 		if (rif == from_rif || rif->bcast_fd.fd < 0)
 			continue;
+		if (to_upstream_only && !relayd_is_upstream_interface(rif))
+			continue;
 
 		rdx_trace("%s: forwarding broadcast packet to %s", from_rif->ifname, rif->ifname);
 		memcpy(eth->ether_shost, rif->sll.sll_addr, ETH_ALEN);
 		send(rif->bcast_fd.fd, packet, len, 0);
 	}
+}
+
+void relayd_forward_bcast_packet(struct relayd_interface *from_rif, void *packet, int len)
+{
+	relayd_forward_bcast_packet_filtered(from_rif, packet, len, false);
 }
 
 static void recv_bcast_packet(struct uloop_fd *fd, unsigned int events)
@@ -647,6 +1027,15 @@ static void recv_bcast_packet(struct uloop_fd *fd, unsigned int events)
 
 		if (forward_bcast && sll.sll_pkttype == PACKET_BROADCAST &&
 				!memcmp(eth->ether_dhost, "\xff\xff\xff\xff\xff\xff", ETH_ALEN)) {
+			if (arp_subnet4_enabled &&
+					eth->ether_type == htons(ETHERTYPE_IP) &&
+					pktlen >= (int)(sizeof(*eth) + sizeof(struct iphdr))) {
+				const struct iphdr *iph = (const struct iphdr *)(eth + 1);
+				const uint8_t *saddr = (const uint8_t *)&iph->saddr;
+
+				if (!relayd_ipv4_in_arp_subnet(saddr))
+					continue;
+			}
 			relayd_fixup_bcast_udp_checksum(pktbuf, pktlen);
 			relayd_forward_bcast_packet(rif, pktbuf, pktlen);
 		}
@@ -695,7 +1084,7 @@ static int init_interface(struct relayd_interface *rif)
 	sll->sll_ifindex = ifr.ifr_ifindex;
 
 	if (ioctl(fd, SIOCGIFADDR, &ifr) < 0) {
-		memcpy(rif->src_ip, DUMMY_IP, sizeof(rif->src_ip));
+		memset(rif->src_ip, 0, sizeof(rif->src_ip));
 	} else {
 		sin = (struct sockaddr_in *) &ifr.ifr_addr;
 		memcpy(rif->src_ip, &sin->sin_addr.s_addr, sizeof(rif->src_ip));
@@ -750,9 +1139,15 @@ static void ping_static_routes(void)
 	struct relayd_pending_route *rt;
 	struct relayd_interface *rif;
 
-	list_for_each_entry(rt, &pending_routes, rt.list)
-		list_for_each_entry(rif, &interfaces, list)
+	list_for_each_entry(rt, &pending_routes, rt.list) {
+		if (rt->timeout.pending || !relayd_ipv4_in_arp_subnet(rt->gateway))
+			continue;
+		list_for_each_entry(rif, &interfaces, list) {
+			if (rt->only_ifindex > 0 && rif->ifindex != rt->only_ifindex)
+				continue;
 			send_arp_request(rif, rt->gateway);
+		}
+	}
 }
 
 static int init_interfaces(void)
@@ -832,7 +1227,10 @@ int relayd_ipv4_init(const struct relayd_config *relayd_config)
 		memcpy(local_addr, relayd_config->local_addr4, sizeof(local_addr));
 		local_route_table = route_table++;
 	}
+	upstream_ifindex = (relayd_config->master.ifindex > 0) ?
+			relayd_config->master.ifindex : 0;
 	arp_subnet4_enabled = relayd_config->arp_subnet4_ifname[0] != '\0';
+	arp_subnet4_from_kernel = false;
 	arp_subnet_count = 0;
 	if (arp_subnet4_enabled) {
 		struct relayd_interface *ref =
@@ -840,11 +1238,30 @@ int relayd_ipv4_init(const struct relayd_config *relayd_config)
 		if (ref && ref->ifindex > 0) {
 			ssize_t cnt = relayd_get_ipv4_subnets(ref->ifindex, arp_subnets,
 					ARRAY_SIZE(arp_subnets));
-			if (cnt > 0)
+			if (cnt > 0) {
 				arp_subnet_count = (size_t)cnt;
+				arp_subnet4_from_kernel = true;
+				dhcp_learned_subnet_valid = false;
+			}
 		}
-		rdx_info("arp-subnet4 (%s): %zu active IPv4 subnet(s)",
-				relayd_config->arp_subnet4_ifname, arp_subnet_count);
+		if (arp_subnet_count == 0 && dhcp_learned_subnet_valid) {
+			arp_subnets[0] = dhcp_learned_subnet;
+			arp_subnet_count = 1;
+		}
+		rdx_info("arp-subnet4 (%s): %zu active IPv4 subnet(s)%s",
+				relayd_config->arp_subnet4_ifname, arp_subnet_count,
+				arp_subnet_count == 0 ? " (awaiting upstream DHCPv4)" : "");
+	}
+
+	if (dhcp_learned_client_ip_valid &&
+			!relayd_ipv4_in_arp_subnet(dhcp_learned_client_ip)) {
+		dhcp_learned_client_ip_valid = false;
+		memset(dhcp_learned_client_ip, 0, sizeof(dhcp_learned_client_ip));
+	}
+	if (dhcp_learned_router_valid &&
+			!relayd_ipv4_in_arp_subnet(dhcp_learned_router)) {
+		dhcp_learned_router_valid = false;
+		memset(dhcp_learned_router, 0, sizeof(dhcp_learned_router));
 	}
 
 	inet_sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -856,6 +1273,15 @@ int relayd_ipv4_init(const struct relayd_config *relayd_config)
 		goto error;
 	if (init_interfaces() < 0)
 		goto error_interfaces;
+	if (parse_dhcp && dhcp_learned_router_valid && upstream_ifindex > 0) {
+		struct relayd_interface *up_rif =
+				relayd_get_interface_by_index(upstream_ifindex);
+
+		if (up_rif) {
+			relayd_add_pending_route_on(up_rif, dhcp_learned_router,
+					(const uint8_t *)"\0\0\0\0", 0, 10000);
+		}
+	}
 	ping_static_routes();
 	return 0;
 
@@ -879,6 +1305,10 @@ void relayd_ipv4_done(void)
 		close(inet_sock);
 		inet_sock = -1;
 	}
+	upstream_ifindex = 0;
 	arp_subnet4_enabled = false;
+	arp_subnet4_from_kernel = false;
 	arp_subnet_count = 0;
+	upstream_requester_count = 0;
+	upstream_requester_next = 0;
 }

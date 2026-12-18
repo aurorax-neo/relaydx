@@ -37,7 +37,7 @@ sudo cmake --install cmake-build-linux --prefix /usr
 可使用以下命令下载并安装：
 
 ```sh
-VERSION=v0.2.4
+VERSION=v0.2.5
 TARGET=x86_64-unknown-linux-musl
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz.sha256"
@@ -58,7 +58,7 @@ TARGET=aarch64-unknown-linux-musl
 每个压缩包只有一个顶层目录，内部为简单的平铺结构：
 
 ```text
-relaydx-v0.2.4-x86_64-unknown-linux-musl/
+relaydx-v0.2.5-x86_64-unknown-linux-musl/
 ├── relaydx
 ├── relaydx.service
 ├── relaydx.default
@@ -91,7 +91,7 @@ sudo relaydx-update
 安装指定版本：
 
 ```sh
-sudo relaydx-update v0.2.4
+sudo relaydx-update v0.2.5
 ```
 
 如果 GitHub 访问较慢或被拦截，可使用会给 GitHub URL 加前缀的加速镜像，
@@ -99,7 +99,7 @@ sudo relaydx-update v0.2.4
 
 ```sh
 sudo relaydx-update --mirror https://ghfast.top
-sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.4
+sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.5
 ```
 
 也可以写进 `/etc/default/relaydx`：
@@ -359,7 +359,7 @@ NetworkManager、systemd-networkd 或发行版网络脚本负责。
 
 在配置的接口之间转发 DHCPv4（UDP 67）。隐含 `-4`。
 
-中继的 DHCP 应答会自动置上广播标志，确保客户端在尚无单播二层路径时也能正常接收。
+中继的 DHCP 应答会自动置上广播标志，确保客户端在尚无单播二层路径时也能正常接收。指定 `-u`（`--upstream`）时，DHCPv4 转发严格按方向隔离：仅接收来自 `-d` 的客户端 `BOOTREQUEST` 并单向发往 `-u`，仅接收来自 `-u` 且目标 `chaddr` 属于下游客户端的 `BOOTREPLY` 并转发至 `-d`（自动忽略共享 Wi-Fi 上其他无线终端的广播 DHCP 应答与下游私接 DHCP 干扰）。
 
 #### `--bcast4`
 
@@ -369,9 +369,11 @@ NetworkManager、systemd-networkd 或发行版网络脚本负责。
 
 #### `--arp-subnet4`
 
-将 IPv4 ARP 主机学习与 ARP 转发限制在 `-u`（`--upstream`）当前已配置的 IPv4 子网内。隐含 `-4`，要求已指定 `-u`。
+将 IPv4 ARP 主机学习、ARP 转发与非 DHCP IPv4 广播限制在 `-u`（`--upstream`）当前活跃的 IPv4 子网内。隐含 `-4`，要求已指定 `-u`。
 
-当 `-u` 切换上游网络（如切换至不同网段的 Wi-Fi 热点）时，下游主机可能仍持有旧 DHCPv4 租约并持续发送旧网段源 IP 的 ARP。启用 `--arp-subnet4` 后，`relaydx` 会忽略不属于 `-u` 当前 IPv4 CIDR 的主机学习（含实时 ARP 与重载时的内核 `RTM_GETNEIGH` 邻居缓存导入）及 ARP 请求/应答转发，并在 `-u` 尚未拿到新 IPv4 地址的空窗期内阻止旧地址污染策略路由表。`--local4` 的 ARP 应答与 DHCPv4 广播转发不受影响，以便下游续租旧地址时仍能收到新热点的 `DHCPNAK`。
+当 `-u` 切换上游网络（如切换至不同网段的 Wi-Fi 热点）时，下游主机可能仍持有旧 DHCPv4 租约并持续发送旧网段源 IP 的 ARP。启用 `--arp-subnet4` 后，`relaydx` 会忽略不属于 `-u` 当前 IPv4 CIDR 的主机学习（含实时 ARP 与重载时的内核 `RTM_GETNEIGH` 邻居缓存导入）及 ARP 请求/应答转发。`--local4` 的 ARP 应答与 DHCPv4 广播转发不受影响，以便下游续租旧地址时仍能收到新热点的 `DHCPNAK`。
+
+`-u` 接口同样支持**不配置本机 IPv4 地址的单 IP 模式**（例如企业无线网中将 `-u` 设为 NetworkManager `ipv4.method disabled`，使无线网卡 MAC 在无线控制器与交换机侧严格只携带下游路由器的唯一 DHCPv4 地址，彻底消除“单 MAC 双 IP / ARP 漂移告警”）：当 `-u` 无内核 IPv4 地址且启用 `--dhcp4` 时，`--arp-subnet4` 会自动从下游客户端的 DHCPv4 应答（`yiaddr` + Option 1 子网掩码）学习当前活跃上游 CIDR，并在 `-u` 链路断开重连时自动重置。
 
 #### `--arp-timeout4 SEC`
 

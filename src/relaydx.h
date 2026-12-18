@@ -58,7 +58,6 @@
 #define IP_FMT "%d.%d.%d.%d"
 #define IP_BUF(c) __uc(c)[0], __uc(c)[1], __uc(c)[2], __uc(c)[3]
 
-#define DUMMY_IP ((uint8_t *)"\x01\x01\x01\x01")
 #define DHCP_FLAG_BROADCAST (1U << 15)
 
 struct relayd_interface;
@@ -231,6 +230,18 @@ void relayd_setup_route(const struct in6_addr *addr, int prefixlen,
 
 int relayd_ipv4_init(const struct relayd_config *relayd_config);
 void relayd_ipv4_done(void);
+void relayd_ipv4_reset_dhcp_subnet(void);
+void relayd_ipv4_clear_dhcp_clients(void);
+bool relayd_has_upstream_interface(void);
+bool relayd_is_upstream_interface(const struct relayd_interface *rif);
+bool relayd_has_pending_route_gateway(const uint8_t gateway[4]);
+bool relayd_ipv4_in_arp_subnet(const uint8_t ip[4]);
+void relayd_learn_arp_subnet_from_dhcp(struct relayd_interface *rif,
+		const uint8_t yiaddr[4], const uint8_t mask[4]);
+void relayd_note_dhcp_router(struct relayd_interface *rif,
+		const uint8_t router[4]);
+void relayd_note_downstream_dhcp_client(const uint8_t mac[ETH_ALEN]);
+bool relayd_is_downstream_dhcp_client(const uint8_t mac[ETH_ALEN]);
 void rtnl_route_set(struct relayd_host *host, struct relayd_route *route,
 		bool add);
 void relayd_add_interface_routes(struct relayd_interface *rif);
@@ -243,8 +254,12 @@ void relayd_add_host_route(struct relayd_host *host, const uint8_t *ipaddr,
 		uint8_t mask);
 void relayd_add_pending_route(const uint8_t *gateway, const uint8_t *dest,
 		uint8_t mask, int timeout);
+void relayd_add_pending_route_on(struct relayd_interface *only_rif,
+		const uint8_t *gateway, const uint8_t *dest, uint8_t mask, int timeout);
 void relayd_forward_bcast_packet(struct relayd_interface *from_rif,
 		void *packet, int len);
+void relayd_forward_bcast_packet_filtered(struct relayd_interface *from_rif,
+		void *packet, int len, bool to_upstream_only);
 void relayd_fixup_bcast_udp_checksum(void *data, int len);
 bool relayd_handle_dhcp_packet(struct relayd_interface *rif, void *data,
 		int len, bool forward, bool parse);

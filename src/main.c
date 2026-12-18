@@ -464,8 +464,11 @@ static void link_event_handler(bool available, bool address_change,
 	 * available=false: a watched link went down (or, with address_change
 	 * set, the monitor lost events and needs a full resync).
 	 */
-	if (!available && !address_change)
-		router_discovery_relay_note_link_reset();
+	if (!available) {
+		relayd_ipv4_reset_dhcp_subnet();
+		if (!address_change)
+			router_discovery_relay_note_link_reset();
+	}
 	if (!runtime_active) {
 		reload_requested = true;
 		uloop_end();
@@ -1346,6 +1349,8 @@ invalid:
 
 runtime_out:
 	stop_relay_runtime();
+	relayd_ipv4_reset_dhcp_subnet();
+	relayd_ipv4_clear_dhcp_clients();
 	reset_router_discovery_relay_cache();
 	if (link_watch_started)
 		relayd_link_watch_done();

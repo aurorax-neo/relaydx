@@ -33,9 +33,15 @@ struct ip_packet {
 
 
 enum {
+	DHCP_OPTION_SUBNET_MASK = 0x01,
 	DHCP_OPTION_ROUTER = 0x03,
+	DHCP_OPTION_MSG_TYPE = 0x35,
 	DHCP_OPTION_ROUTES = 0x79,
 	DHCP_OPTION_END	= 0xff,
+};
+
+enum {
+	DHCP_MSG_NAK = 6,
 };
 
 struct dhcp_option {
@@ -138,11 +144,14 @@ relayd_fixup_bcast_udp_checksum(void *data, int len)
 }
 
 static void
-parse_dhcp_options(struct relayd_host *host, struct dhcp_header *dhcp, int len)
+parse_dhcp_options(struct relayd_interface *rif, struct relayd_host *host,
+		struct dhcp_header *dhcp, int len)
 {
 	uint8_t *cursor = dhcp->option_data;
 	uint8_t *end = (uint8_t *)dhcp + len;
 	static const uint8_t dest[4] = {0, 0, 0, 0};
+	struct relayd_interface *only_rif =
+			relayd_is_upstream_interface(rif) ? rif : NULL;
 
 	while (cursor < end) {
 		uint8_t code = *cursor++;
@@ -168,10 +177,11 @@ parse_dhcp_options(struct relayd_host *host, struct dhcp_header *dhcp, int len)
 			if (option_len < 4 || option_data[0] == 0 ||
 					option_data[0] == 127 || option_data[0] >= 224)
 				break;
-			if (!memcmp(option_data, host->ipaddr, 4))
+			relayd_note_dhcp_router(rif, option_data);
+			if (host && !memcmp(option_data, host->ipaddr, 4))
 				relayd_add_host_route(host, dest, 0);
 			else
-				relayd_add_pending_route(option_data, dest, 0, 10000);
+				relayd_add_pending_route_on(only_rif, option_data, dest, 0, 10000);
 			break;
 		case DHCP_OPTION_ROUTES:
 			rdx_debug("Found DHCPv4 static routes option (len=%u)",
@@ -184,12 +194,55 @@ parse_dhcp_options(struct relayd_host *host, struct dhcp_header *dhcp, int len)
 	}
 }
 
+static void
+inspect_dhcp_reply_subnet(struct relayd_interface *rif,
+		struct dhcp_header *dhcp, int len)
+{
+	uint8_t *cursor = dhcp->option_data;
+	uint8_t *end = (uint8_t *)dhcp + len;
+	const uint8_t *subnet_mask = NULL;
+	uint8_t msg_type = 0;
+
+	if (dhcp->yiaddr.s_addr == 0)
+		return;
+
+	while (cursor < end) {
+		uint8_t code = *cursor++;
+		uint8_t option_len;
+		uint8_t *option_data;
+
+		if (code == 0)
+			continue;
+		if (code == DHCP_OPTION_END)
+			break;
+		if (cursor >= end)
+			break;
+		option_len = *cursor++;
+		if ((size_t)(end - cursor) < option_len)
+			break;
+		option_data = cursor;
+		cursor += option_len;
+
+		if (code == DHCP_OPTION_SUBNET_MASK && option_len >= 4)
+			subnet_mask = option_data;
+		else if (code == DHCP_OPTION_MSG_TYPE && option_len >= 1)
+			msg_type = option_data[0];
+	}
+
+	if (msg_type != DHCP_MSG_NAK && subnet_mask) {
+		relayd_learn_arp_subnet_from_dhcp(rif,
+				(const uint8_t *)&dhcp->yiaddr.s_addr, subnet_mask);
+	}
+}
+
 bool relayd_handle_dhcp_packet(struct relayd_interface *rif, void *data, int len, bool forward, bool parse)
 {
 	struct ip_packet *pkt = data;
 	struct udphdr *udp;
 	struct dhcp_header *dhcp;
 	struct relayd_host *host;
+	bool has_upstream;
+	bool from_upstream;
 	int udplen;
 	int ip_header_len;
 	int frame_payload_len;
@@ -237,10 +290,40 @@ bool relayd_handle_dhcp_packet(struct relayd_interface *rif, void *data, int len
 	if (!forward)
 		return true;
 
+	has_upstream = relayd_has_upstream_interface();
+	from_upstream = relayd_is_upstream_interface(rif);
+
+	if (has_upstream) {
+		if (dhcp->op == 1) {
+			/* Never relay upstream WAN/Wi-Fi clients' DHCP requests downstream. */
+			if (from_upstream)
+				return true;
+			if (dhcp->hlen == ETH_ALEN)
+				relayd_note_downstream_dhcp_client(dhcp->chaddr);
+			relayd_note_downstream_dhcp_client(pkt->eth.ether_shost);
+		} else {
+			/*
+			 * Never leak a rogue downstream DHCP server onto the upstream WAN,
+			 * and ignore broadcast DHCP replies on shared Wi-Fi addressed to
+			 * unrelated third-party wireless clients.
+			 */
+			if (!from_upstream)
+				return true;
+			if (dhcp->hlen == ETH_ALEN &&
+					!relayd_is_downstream_dhcp_client(dhcp->chaddr))
+				return true;
+		}
+	}
+
 	if (dhcp->op == 2) {
-		host = relayd_refresh_host(rif, pkt->eth.ether_shost, (void *) &pkt->iph.saddr);
-		if (host && parse)
-			parse_dhcp_options(host, dhcp, udplen - sizeof(struct udphdr));
+		int dhcp_len = udplen - (int)sizeof(struct udphdr);
+
+		if (from_upstream)
+			inspect_dhcp_reply_subnet(rif, dhcp, dhcp_len);
+		host = relayd_refresh_host(rif, pkt->eth.ether_shost,
+				(const uint8_t *)&pkt->iph.saddr);
+		if (parse)
+			parse_dhcp_options(rif, host, dhcp, dhcp_len);
 	}
 
 	rdx_trace("%s: handling DHCPv4 %s", rif->ifname,
@@ -251,7 +334,8 @@ bool relayd_handle_dhcp_packet(struct relayd_interface *rif, void *data, int len
 	update_udp_checksum((const uint8_t *)data + sizeof(pkt->eth) +
 			offsetof(struct iphdr, saddr), udp, udplen);
 
-	relayd_forward_bcast_packet(rif, data, len);
+	relayd_forward_bcast_packet_filtered(rif, data, len,
+			has_upstream && dhcp->op == 1);
 
 	return true;
 }

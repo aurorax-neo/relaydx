@@ -23,7 +23,9 @@ conflict detection, 3-layer cold-reboot NDP self-healing via `fe80::` IID
 pre-warming + 0-drop per-prefix `iif` `table 16900` discovery + carved `> /plen`
 delegated/on-link/unreachable subnet preservation + downstream `NUD_STALE`
 keepalive + `--ndp-external6` `table 16901` isolation + `[detached]` `proto 169`
-FIB rule purge, and `--arp-subnet4`)
+FIB rule purge, `--arp-subnet4` including single-IP addressless `-u` DHCPv4
+subnet learning, directional DHCPv4 filtering, and steady-state zero broadcast
+ARP/GARP verification)
 end-to-end paths.
 They use `RELAYDX_BIN` when set; otherwise they default to the Debian VM path
 used by the project integration environment. The Python RA and DHCPv6 helper

@@ -3363,4 +3363,454 @@ grep -q "\[INFO\]\[ndp6\] Removed mirrored address 2001:db8:a700::1/64 from rdx1
     fail "missing [INFO][ndp6] Removed mirrored address log on shutdown after successful mirror"
 
 echo "[PASS] 11. Unified logging levels (default info, subsystem filters, proactive RL timer, wedged/EPIPE/TTY/syslog sinks & ACK-verified mirror logs) verified"
+
+# ==============================================================================
+# 12. Enterprise Wi-Fi single-IP addressless -u + zero ARP/GARP storm + no 1.1.1.1
+# ==============================================================================
+R ip -4 addr flush dev rdx0
+R ip -4 addr flush dev rdx1
+U ip -4 addr flush dev up0
+D ip -4 addr flush dev down0
+R ip -4 neigh flush all
+U ip -4 neigh flush all
+D ip -4 neigh flush all
+
+U ip -4 addr add 10.119.116.1/24 dev up0
+# Seed a pre-existing upstream Wi-Fi bystander in nsrelay's kernel ARP cache:
+# relaydx must NOT import non-gateway upstream Wi-Fi peers from RTM_GETNEIGH.
+R ip -4 neigh replace 10.119.116.95 lladdr 2e:2f:f1:c4:35:dc nud stale dev rdx0
+
+LOG12="$WORK/relay12.log"
+JOURNAL_STREAM="" nsenter --net=/run/netns/nsrelay "$BIN" \
+    -4 -u rdx0 -d rdx1 --dhcp4 --bcast4 --arp-subnet4 --arp-timeout4 2 --no-sysctl \
+    --log-level debug >"$LOG12" 2>&1 &
+p=$!
+relay12_active() {
+    grep -q "\[INFO\]\[core\] Relay active on 2 interfaces" "$LOG12" 2>/dev/null
+}
+wait_for 5 relay12_active
+
+# 12a) Pre-existing upstream bystander .95 must not be imported into table 16801
+assert_output_lacks "10.119.116.95" R ip route show table 16801
+
+# 12b) Stale downstream ARP & stale non-DHCP IPv4 broadcast must NOT leak to up0
+# while addressless rdx0 awaits upstream DHCPv4 subnet discovery, AND rogue
+# upstream BOOTREQUEST / downstream BOOTREPLY must be directionally isolated.
+python3 - "$WORK" <<'PY'
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+work_dir = sys.argv[1]
+
+def read_mac(netns, ifname):
+    out = subprocess.check_output(
+        ["ip", "netns", "exec", netns, "cat", f"/sys/class/net/{ifname}/address"],
+        text=True,
+    ).strip()
+    return bytes(int(x, 16) for x in out.split(":"))
+
+def ip_csum(hdr_bytes):
+    total = 0
+    for i in range(0, len(hdr_bytes), 2):
+        total += (hdr_bytes[i] << 8) + hdr_bytes[i + 1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+def send_raw(netns, ifname, frame_bytes):
+    code = (
+        "import socket, sys; "
+        "s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW); "
+        f"s.bind(({ifname!r}, 0)); "
+        "s.send(sys.stdin.buffer.read()); "
+        "s.close()"
+    )
+    subprocess.run(
+        ["ip", "netns", "exec", netns, "python3", "-c", code],
+        input=frame_bytes,
+        check=True,
+    )
+
+def build_udp_bcast(src_mac, src_ip, sport, dport, payload):
+    udp_len = 8 + len(payload)
+    udp = struct.pack("!HHHH", sport, dport, udp_len, 0) + payload
+    iph = bytearray(
+        struct.pack(
+            "!BBHHHBBH4s4s",
+            0x45, 0, 20 + udp_len, 1, 0, 64, 17, 0,
+            socket.inet_aton(src_ip), b"\xff\xff\xff\xff",
+        )
+    )
+    struct.pack_into("!H", iph, 10, ip_csum(iph))
+    return struct.pack("!6s6sH", b"\xff" * 6, src_mac, 0x0800) + bytes(iph) + udp
+
+down_mac = read_mac("nsdown", "down0")
+up_mac = read_mac("nsup", "up0")
+rdx0_mac = read_mac("nsrelay", "rdx0")
+rdx1_mac = read_mac("nsrelay", "rdx1")
+
+# Start raw packet sniffer on up0 & down0 to check directional & stale isolation
+sniff_code = """
+import socket, sys, time
+ifname = sys.argv[1]
+dur = float(sys.argv[2])
+out_path = sys.argv[3]
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3))
+s.bind((ifname, 0))
+s.setblocking(False)
+pkts = []
+end = time.monotonic() + dur
+while time.monotonic() < end:
+    try:
+        data, addr = s.recvfrom(4096)
+        if addr[2] != 4:
+            pkts.append(data.hex())
+    except BlockingIOError:
+        time.sleep(0.01)
+s.close()
+with open(out_path, "w", encoding="utf-8") as fp:
+    fp.write("\\n".join(pkts))
+"""
+up_cap1 = os.path.join(work_dir, "up_cap1.hex")
+down_cap1 = os.path.join(work_dir, "down_cap1.hex")
+p_up = subprocess.Popen(["ip", "netns", "exec", "nsup", "python3", "-c", sniff_code, "up0", "1.2", up_cap1])
+p_dn = subprocess.Popen(["ip", "netns", "exec", "nsdown", "python3", "-c", sniff_code, "down0", "1.2", down_cap1])
+time.sleep(0.15)
+
+# 1) Stale ARP from down0 (10.119.120.162)
+stale_arp = struct.pack(
+    "!6s6sHHHBBH6s4s6s4s",
+    b"\xff" * 6, down_mac, 0x0806, 1, 0x0800, 6, 4, 1,
+    down_mac, socket.inet_aton("10.119.120.162"),
+    b"\x00" * 6, socket.inet_aton("10.119.120.1"),
+)
+send_raw("nsdown", "down0", stale_arp)
+
+# 2) Stale non-DHCP UDP broadcast from down0 (10.119.120.162:137 -> 255.255.255.255:137)
+send_raw("nsdown", "down0", build_udp_bcast(down_mac, "10.119.120.162", 137, 137, b"STALEBCAST"))
+
+# 3) Upstream colleague DHCPDISCOVER (op=1) on up0 -> must NOT be relayed to down0
+colleague_mac = bytes.fromhex("2e2ff1c435dc")
+up_disc = struct.pack(
+    "!BBBBIHH4s4s4s4s16s64s128sI4s",
+    1, 1, 6, 0, 0xCAFE0001, 0, 0x8000,
+    b"\x00" * 4, b"\x00" * 4, b"\x00" * 4, b"\x00" * 4,
+    colleague_mac + (b"\x00" * 10), b"\x00" * 64, b"\x00" * 128,
+    0x63825363, b"\x35\x01\x01\xff",
+)
+send_raw("nsup", "up0", build_udp_bcast(colleague_mac, "0.0.0.0", 68, 67, up_disc))
+
+# 4) Rogue downstream DHCPOFFER (op=2) on down0 -> must NOT be relayed to up0
+rogue_offer = struct.pack(
+    "!BBBBIHH4s4s4s4s16s64s128sI10s",
+    2, 1, 6, 0, 0xCAFE0002, 0, 0x8000,
+    b"\x00" * 4, socket.inet_aton("192.168.99.50"), b"\x00" * 4, b"\x00" * 4,
+    down_mac + (b"\x00" * 10), b"\x00" * 64, b"\x00" * 128,
+    0x63825363, b"\x35\x01\x02\x01\x04\xff\xff\xff\x00\xff",
+)
+send_raw("nsdown", "down0", build_udp_bcast(down_mac, "192.168.99.1", 67, 68, rogue_offer))
+
+p_up.wait(timeout=5.0)
+p_dn.wait(timeout=5.0)
+
+up_frames = [bytes.fromhex(x) for x in open(up_cap1, encoding="utf-8").read().splitlines() if x]
+dn_frames = [bytes.fromhex(x) for x in open(down_cap1, encoding="utf-8").read().splitlines() if x]
+
+for f in up_frames:
+    if f[6:12] == rdx0_mac:
+        if b"STALEBCAST" in f or socket.inet_aton("10.119.120.162") in f:
+            raise SystemExit("stale 10.119.120.162 frame leaked onto upstream up0")
+        if b"\xca\xfe\x00\x02" in f:
+            raise SystemExit("rogue downstream DHCPOFFER leaked onto upstream up0")
+
+for f in dn_frames:
+    if f[6:12] == rdx1_mac and b"\xca\xfe\x00\x01" in f:
+        raise SystemExit("upstream client DHCPDISCOVER leaked onto downstream down0")
+
+# 5) Unrelated Wi-Fi colleague broadcast DHCPACK on up0 must be ignored, while
+#    legitimate DHCPREQUEST from down0 + DHCPACK from up0 must be relayed and
+#    teach addressless -u its active subnet 10.119.116.0/24 + router 10.119.116.1.
+up_cap2 = os.path.join(work_dir, "up_cap2.hex")
+down_cap2 = os.path.join(work_dir, "down_cap2.hex")
+p_up2 = subprocess.Popen(["ip", "netns", "exec", "nsup", "python3", "-c", sniff_code, "up0", "1.4", up_cap2])
+p_dn2 = subprocess.Popen(["ip", "netns", "exec", "nsdown", "python3", "-c", sniff_code, "down0", "1.4", down_cap2])
+time.sleep(0.15)
+
+colleague_opts = (
+    b"\x35\x01\x05"
+    + b"\x01\x04" + socket.inet_aton("255.255.255.0")
+    + b"\x03\x04" + socket.inet_aton("10.119.199.1")
+    + b"\xff"
+)
+colleague_ack = struct.pack(
+    "!BBBBIHH4s4s4s4s16s64s128sI",
+    2, 1, 6, 0, 0xCAFE0003, 0, 0x8000,
+    b"\x00" * 4, socket.inet_aton("10.119.199.50"),
+    socket.inet_aton("10.119.199.1"), b"\x00" * 4,
+    colleague_mac + (b"\x00" * 10), b"\x00" * 64, b"\x00" * 128,
+    0x63825363,
+) + colleague_opts
+send_raw("nsup", "up0", build_udp_bcast(up_mac, "10.119.199.1", 67, 68, colleague_ack))
+time.sleep(0.05)
+
+down_req = struct.pack(
+    "!BBBBIHH4s4s4s4s16s64s128sI4s",
+    1, 1, 6, 0, 0x11223344, 0, 0x8000,
+    b"\x00" * 4, b"\x00" * 4, b"\x00" * 4, b"\x00" * 4,
+    down_mac + (b"\x00" * 10), b"\x00" * 64, b"\x00" * 128,
+    0x63825363, b"\x35\x01\x03\xff",
+)
+send_raw("nsdown", "down0", build_udp_bcast(down_mac, "0.0.0.0", 68, 67, down_req))
+time.sleep(0.08)
+
+opts = (
+    b"\x35\x01\x05"                          # DHCPACK (5)
+    + b"\x01\x04" + socket.inet_aton("255.255.255.0")
+    + b"\x03\x04" + socket.inet_aton("10.119.116.1")
+    + b"\xff"
+)
+ack_bootp = struct.pack(
+    "!BBBBIHH4s4s4s4s16s64s128sI",
+    2, 1, 6, 0, 0x11223344, 0, 0x8000,
+    b"\x00" * 4, socket.inet_aton("10.119.116.180"),
+    socket.inet_aton("10.119.116.1"), b"\x00" * 4,
+    down_mac + (b"\x00" * 10), b"\x00" * 64, b"\x00" * 128,
+    0x63825363,
+) + opts
+send_raw("nsup", "up0", build_udp_bcast(up_mac, "10.119.116.1", 67, 68, ack_bootp))
+p_up2.wait(timeout=5.0)
+p_dn2.wait(timeout=5.0)
+
+up_frames2 = [bytes.fromhex(x) for x in open(up_cap2, encoding="utf-8").read().splitlines() if x]
+dn_frames2 = [bytes.fromhex(x) for x in open(down_cap2, encoding="utf-8").read().splitlines() if x]
+if not any(f[6:12] == rdx0_mac and b"\x11\x22\x33\x44" in f for f in up_frames2):
+    raise SystemExit("legitimate downstream DHCPREQUEST was not relayed to up0")
+if any(f[6:12] == rdx1_mac and b"\xca\xfe\x00\x03" in f for f in dn_frames2):
+    raise SystemExit("unrelated colleague broadcast DHCPACK leaked onto down0")
+if not any(f[6:12] == rdx1_mac and b"\x11\x22\x33\x44" in f for f in dn_frames2):
+    raise SystemExit("legitimate upstream DHCPACK was not relayed to down0")
+PY
+
+assert_output_lacks "10.119.120.162" R ip route show table 16800
+assert_not grep -q "10.119.199.0/24" "$LOG12"
+grep -q "learned active subnet 10.119.116.0/24 from DHCPv4" "$LOG12" || \
+    fail "addressless -u --arp-subnet4 failed to learn 10.119.116.0/24 from upstream DHCPACK"
+assert_output_has "default via 10.119.116.1 dev rdx0" R ip route show table 16801
+
+# Configure an external Internet destination behind up0 and configure the leased
+# IP ONLY on down0 (rdx0 remains completely IPv4-addressless, while nsrelay's
+# main table has NO route to 198.51.100.1 — proving table 16801 default route works!)
+U ip -4 addr add 198.51.100.1/32 dev lo
+D ip -4 addr add 10.119.116.180/24 dev down0
+D ip -4 route add default via 10.119.116.1 dev down0
+D ping -4 -c 2 -W 2 10.119.116.1 >/dev/null || \
+    fail "IPv4 gateway ping failed with addressless -u single-IP mode"
+D ping -4 -c 2 -W 2 198.51.100.1 >/dev/null || \
+    fail "IPv4 off-subnet default-route forwarding failed with addressless -u single-IP mode"
+assert_output_has "10.119.116.180 dev rdx1" R ip route show table 16800
+assert_output_lacks "inet " R ip -4 addr show dev rdx0
+
+# 12c) Simulate shared enterprise Wi-Fi background ARP noise + 3.5s keepalive/NUD_PROBE
+# window: verify ZERO gratuitous ARPs, ZERO third-party Wi-Fi peer learning/polling,
+# ZERO 1.1.1.1 DUMMY_IP pollution, and ZERO broadcast ARP frames on up0 in steady state!
+python3 - "$WORK" <<'PY'
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+work_dir = sys.argv[1]
+
+def read_mac(netns, ifname):
+    out = subprocess.check_output(
+        ["ip", "netns", "exec", netns, "cat", f"/sys/class/net/{ifname}/address"],
+        text=True,
+    ).strip()
+    return bytes(int(x, 16) for x in out.split(":"))
+
+def send_raw(netns, ifname, frame_bytes):
+    code = (
+        "import socket, sys; "
+        "s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW); "
+        f"s.bind(({ifname!r}, 0)); "
+        "s.send(sys.stdin.buffer.read()); "
+        "s.close()"
+    )
+    subprocess.run(
+        ["ip", "netns", "exec", netns, "python3", "-c", code],
+        input=frame_bytes,
+        check=True,
+    )
+
+down_mac = read_mac("nsdown", "down0")
+up_mac = read_mac("nsup", "up0")
+rdx0_mac = read_mac("nsrelay", "rdx0")
+rdx1_mac = read_mac("nsrelay", "rdx1")
+peer95_mac = bytes.fromhex("2e2ff1c435dc")
+peer189_mac = bytes.fromhex("a6696eb05da5")
+
+sniff_arp = """
+import socket, sys, time
+ifname = sys.argv[1]
+dur = float(sys.argv[2])
+out_path = sys.argv[3]
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+s.bind((ifname, 0))
+s.setblocking(False)
+pkts = []
+end = time.monotonic() + dur
+while time.monotonic() < end:
+    try:
+        data, addr = s.recvfrom(4096)
+        if addr[2] != 4:
+            pkts.append(data.hex())
+    except BlockingIOError:
+        time.sleep(0.01)
+s.close()
+with open(out_path, "w", encoding="utf-8") as fp:
+    fp.write("\\n".join(pkts))
+"""
+up_arp_path = os.path.join(work_dir, "up_arp12.hex")
+dn_arp_path = os.path.join(work_dir, "dn_arp12.hex")
+p_up = subprocess.Popen(["ip", "netns", "exec", "nsup", "python3", "-c", sniff_arp, "up0", "3.6", up_arp_path])
+p_dn = subprocess.Popen(["ip", "netns", "exec", "nsdown", "python3", "-c", sniff_arp, "down0", "3.6", dn_arp_path])
+time.sleep(0.15)
+
+# Inject third-party Wi-Fi ARPs on up0:
+# 1) Colleague .95 asking for gateway 10.119.116.1 (already known on rdx0 -> must not even reach down0)
+send_raw("nsup", "up0", struct.pack(
+    "!6s6sHHHBBH6s4s6s4s",
+    b"\xff" * 6, peer95_mac, 0x0806, 1, 0x0800, 6, 4, 1,
+    peer95_mac, socket.inet_aton("10.119.116.95"),
+    b"\x00" * 6, socket.inet_aton("10.119.116.1"),
+))
+# 2) Colleague .95 asking for unknown colleague 10.119.116.200 (must NOT learn .95 into table 16801 or poll on up0)
+send_raw("nsup", "up0", struct.pack(
+    "!6s6sHHHBBH6s4s6s4s",
+    b"\xff" * 6, peer95_mac, 0x0806, 1, 0x0800, 6, 4, 1,
+    peer95_mac, socket.inet_aton("10.119.116.95"),
+    b"\x00" * 6, socket.inet_aton("10.119.116.200"),
+))
+# 3) Colleague .189 broadcasting Gratuitous ARP Request & Gratuitous ARP Reply
+for op in (1, 2):
+    send_raw("nsup", "up0", struct.pack(
+        "!6s6sHHHBBH6s4s6s4s",
+        b"\xff" * 6, peer189_mac, 0x0806, 1, 0x0800, 6, 4, op,
+        peer189_mac, socket.inet_aton("10.119.116.189"),
+        b"\xff" * 6, socket.inet_aton("10.119.116.189"),
+    ))
+
+# 4) Downstream router 22-1 (down0) sending L2 UNICAST NUD_PROBE renewal for gateway 10.119.116.1
+send_raw("nsdown", "down0", struct.pack(
+    "!6s6sHHHBBH6s4s6s4s",
+    rdx1_mac, down_mac, 0x0806, 1, 0x0800, 6, 4, 1,
+    down_mac, socket.inet_aton("10.119.116.180"),
+    b"\x00" * 6, socket.inet_aton("10.119.116.1"),
+))
+
+p_up.wait(timeout=6.0)
+p_dn.wait(timeout=6.0)
+
+up_arps = [bytes.fromhex(x) for x in open(up_arp_path, encoding="utf-8").read().splitlines() if x]
+dn_arps = [bytes.fromhex(x) for x in open(dn_arp_path, encoding="utf-8").read().splitlines() if x]
+
+for f in up_arps:
+    if len(f) < 42 or f[6:12] != rdx0_mac:
+        continue
+    dhost = f[0:6]
+    op, sha, spa, tha, tpa = struct.unpack_from("!H6s4s6s4s", f, 20)
+    spa_s = socket.inet_ntoa(spa)
+    tpa_s = socket.inet_ntoa(tpa)
+    if spa_s == "1.1.1.1":
+        raise SystemExit(f"rdx0 transmitted bogus DUMMY_IP 1.1.1.1 on upstream Wi-Fi: tpa={tpa_s}")
+    if spa_s != "10.119.116.180":
+        raise SystemExit(f"rdx0 transmitted unexpected sender IP {spa_s} on single-IP upstream Wi-Fi")
+    if spa == tpa:
+        raise SystemExit(f"rdx0 broadcast unsolicited Gratuitous ARP for {spa_s} on upstream Wi-Fi")
+    if tpa_s in ("10.119.116.180", "10.119.116.95", "10.119.116.189", "10.119.116.200"):
+        raise SystemExit(f"rdx0 leaked ARP request for {tpa_s} onto upstream Wi-Fi")
+    if dhost == b"\xff" * 6:
+        raise SystemExit(f"rdx0 sent L2 broadcast ARP on steady-state upstream Wi-Fi: op={op} spa={spa_s} tpa={tpa_s}")
+
+for f in dn_arps:
+    if len(f) < 42 or f[6:12] != rdx1_mac:
+        continue
+    op, sha, spa, tha, tpa = struct.unpack_from("!H6s4s6s4s", f, 20)
+    spa_s = socket.inet_ntoa(spa)
+    tpa_s = socket.inet_ntoa(tpa)
+    if spa_s == "1.1.1.1":
+        raise SystemExit(f"rdx1 transmitted bogus DUMMY_IP 1.1.1.1 onto downstream: tpa={tpa_s}")
+    if spa == tpa:
+        raise SystemExit(f"rdx1 broadcast unsolicited Gratuitous ARP for {spa_s} onto downstream")
+    if tpa_s in ("10.119.116.1", "10.119.116.95", "10.119.116.189") or spa_s == "10.119.116.189":
+        raise SystemExit(f"rdx1 leaked upstream gateway/GARP ARP ({spa_s} -> {tpa_s}) onto downstream")
+PY
+
+assert_output_lacks "10.119.116.95" R ip route show table 16801
+assert_output_lacks "10.119.116.189" R ip route show table 16801
+assert_output_lacks "10.119.116.200" R ip route show table 16801
+assert_output_lacks "1.1.1.1" D ip -4 neigh show
+assert_output_has "10.119.116.180 dev rdx1" R ip route show table 16800
+assert_output_has "default via 10.119.116.1 dev rdx0" R ip route show table 16801
+
+# 12d) On-demand upstream->downstream 1-shot resolution of a silent secondary
+# downstream IP (.181) AND downstream->upstream peer (.108) must both succeed on
+# the very first packet, and once idle (> 2s) non-gateway peer .108 must quietly
+# expire from table 16801!
+D ip -4 addr add 10.119.116.181/24 dev down0
+U ip -4 addr add 10.119.116.108/24 dev up0
+U ping -4 -c 1 -W 2 -I 10.119.116.108 10.119.116.181 >/dev/null || \
+    fail "1-shot upstream-initiated ARP & ping to silent downstream .181 failed"
+assert_output_has "10.119.116.181 dev rdx1" R ip route show table 16800
+assert_output_has "10.119.116.108 dev rdx0" R ip route show table 16801
+peer108_expired() {
+    ! output_has "10.119.116.108" R ip route show table 16801
+}
+wait_for 5 peer108_expired
+assert_output_has "default via 10.119.116.1 dev rdx0" R ip route show table 16801
+
+# 12e) Soft reload (SIGHUP) while addressless -u stays on the same Wi-Fi AP must
+# preserve both the DHCP-learned subnet and the DHCP-learned default route in 16801!
+relay12_count() {
+    grep -c "\[INFO\]\[core\] Relay active on 2 interfaces" "$LOG12" 2>/dev/null || true
+}
+c12_before=$(relay12_count)
+kill -HUP "$p"
+relay12_at_least() {
+    [ "$(relay12_count)" -ge "$1" ]
+}
+wait_for 5 relay12_at_least $((c12_before + 1))
+def12_restored() {
+    output_has "default via 10.119.116.1 dev rdx0" R ip route show table 16801
+}
+wait_for 5 def12_restored
+D ping -4 -c 1 -W 2 198.51.100.1 >/dev/null || \
+    fail "off-subnet IPv4 forwarding broke after SIGHUP soft reload in addressless -u mode"
+
+# 12f) Upstream carrier flap (Wi-Fi hotspot switch) on addressless -u must purge
+# the old DHCP-learned subnet & router so stale 10.119.116.180 ARPs are blocked!
+c12_before=$(relay12_count)
+U ip link set up0 down
+rdx0_down12() { output_has "NO-CARRIER" R ip link show dev rdx0; }
+wait_for 5 rdx0_down12
+U ip -4 addr flush dev up0
+U ip link set up0 up
+U ip -4 addr add 172.20.10.1/28 dev up0
+wait_for 10 relay12_at_least $((c12_before + 1))
+assert_output_lacks "10.119.116.1" R ip route show table 16801
+assert_output_lacks "10.119.116.180" R ip route show table 16800
+D ping -4 -c 1 -W 1 10.119.116.1 >/dev/null 2>&1 || true
+assert_output_lacks "10.119.116.180" R ip route show table 16800
+
+U ip -4 addr del 198.51.100.1/32 dev lo 2>/dev/null || true
+kill -TERM "$p"
+wait "$p"
+p=""
+echo "[PASS] 12. Single-IP addressless -u --arp-subnet4, zero Wi-Fi ARP/GARP storm, unicast NUD_PROBE & no 1.1.1.1 pollution verified"
 echo "ALL_HOTSPOT_SWITCH_E2E_PASSED"

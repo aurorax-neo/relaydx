@@ -39,7 +39,7 @@ Official release binaries are fully static musl builds, so they do not require
 a particular glibc version. For x86-64 Linux, download and install with:
 
 ```sh
-VERSION=v0.2.4
+VERSION=v0.2.5
 TARGET=x86_64-unknown-linux-musl
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "https://github.com/aurorax-neo/relaydx/releases/download/${VERSION}/relaydx-${VERSION}-${TARGET}.tar.gz.sha256"
@@ -60,7 +60,7 @@ TARGET=aarch64-unknown-linux-musl
 Each archive has one top-level directory with a flat layout:
 
 ```text
-relaydx-v0.2.4-x86_64-unknown-linux-musl/
+relaydx-v0.2.5-x86_64-unknown-linux-musl/
 ├── relaydx
 ├── relaydx.service
 ├── relaydx.default
@@ -93,7 +93,7 @@ sudo relaydx-update
 Install a specific release:
 
 ```sh
-sudo relaydx-update v0.2.4
+sudo relaydx-update v0.2.5
 ```
 
 If GitHub is slow or blocked, use a download mirror that prefixes GitHub URLs,
@@ -101,7 +101,7 @@ such as `https://ghfast.top`:
 
 ```sh
 sudo relaydx-update --mirror https://ghfast.top
-sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.4
+sudo RELAYDX_GITHUB_MIRROR=https://ghfast.top relaydx-update v0.2.5
 ```
 
 The same variable can be stored in `/etc/default/relaydx`:
@@ -383,7 +383,11 @@ Add a downstream (LAN / VM / bridge) interface. Repeatable.
 Relay DHCPv4 (UDP port 67) across configured interfaces. Implies `-4`.
 
 Relayed DHCP replies have the broadcast flag set so clients accept them
-without a unicast L2 path through the relay.
+without a unicast L2 path through the relay. When `-u` (`--upstream`) is set,
+DHCPv4 forwarding is directional: client `BOOTREQUEST` frames are accepted only
+from `-d` and forwarded only to `-u`, while server `BOOTREPLY` frames are
+accepted only from `-u` for known downstream client MACs (ignoring unrelated
+broadcast DHCP traffic on shared Wi-Fi networks and rogue downstream servers).
 
 #### `--bcast4`
 
@@ -396,18 +400,26 @@ finalizes `CHECKSUM_PARTIAL` UDP checksums on virtual or bridged interfaces
 
 #### `--arp-subnet4`
 
-Restrict IPv4 ARP host learning and ARP relaying to the active IPv4 subnet(s)
-configured on `-u` (`--upstream`). Implies `-4`; requires `-u`.
+Restrict IPv4 ARP host learning, ARP relaying, and non-DHCP IPv4 broadcast
+forwarding to the active IPv4 subnet(s) on `-u` (`--upstream`). Implies `-4`;
+requires `-u`.
 
 When `-u` switches upstream networks (for example roaming between Wi-Fi
 hotspots with different IPv4 subnets), downstream hosts holding stale DHCPv4
 leases may keep sending ARP packets with their old source IP. With
 `--arp-subnet4`, `relaydx` ignores hosts (from both live ARP packets and the
 kernel `RTM_GETNEIGH` cache) and drops ARP requests/replies outside `-u`'s
-current IPv4 CIDR(s), including during the gap before `-u` acquires a new IPv4
-address. `--local4` ARP replies and DHCPv4 broadcast forwarding remain active
-so downstream clients renewing a stale lease can still receive `DHCPNAK` from
-the new upstream DHCP server.
+current IPv4 CIDR(s). `--local4` ARP replies and DHCPv4 broadcast forwarding
+remain active so downstream clients renewing a stale lease can still receive
+`DHCPNAK` from the new upstream DHCP server.
+
+`-u` can also run **without its own host IPv4 address** (for example
+NetworkManager `ipv4.method disabled` on enterprise Wi-Fi so the wireless STA
+MAC carries strictly one IPv4 address — the downstream router's DHCPv4 lease —
+avoiding dual-IP or ARP-drift controller alarms). When `-u` has no kernel IPv4
+address and `--dhcp4` is enabled, `--arp-subnet4` automatically learns the
+active upstream CIDR from relayed DHCPv4 replies (`yiaddr` + Option 1 Subnet
+Mask) and resets it whenever `-u` loses carrier.
 
 #### `--arp-timeout4 SEC`
 
